@@ -6,16 +6,42 @@ on:
     branches: [main]
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
       - run: npm test
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache npm and Playwright browsers
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/ms-playwright
+          key: ${{ runner.os }}-pw-${{ hashFiles('package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-pw-
+      - run: npm install
+      - run: npm run build
+      - name: Install Chromium
+        run: |
+          if [ "${{ steps.cache-deps.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install-deps chromium
+          fi
       - run: npm run test:smoke
