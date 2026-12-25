@@ -11,6 +11,7 @@ The programmatic in-page interface remains `window.cloudCatcher`:
 - `getProgress(location?)` returns confirmed Level 1 progress.
 - `getStorageMode()` returns `'lifeos'` or `'browser'`.
 - `configureVision({endpoint})` overrides the server-side vision adapter endpoint (default `/.netlify/functions/suggest-clouds`; no API keys ever live in browser code).
+- `getDriveStatus()`, `connectDrive(opts)`, `backupToDrive()`, `restoreFromDrive()`, `syncDrive(opts)`, `resolveDriveConflict(conflictId, choice)`, `setDriveAutoSync(enabled)`, and `disconnectDrive()` manage optional private Google Drive folder backup/sync in standalone browser mode (see [`docs/GOOGLE_DRIVE.md`](GOOGLE_DRIVE.md)).
 - `addPhoto(data)` and `updatePhoto(id, patch)` create or edit photo metadata.
 - `addDetection(data)` and `updateDetection(id, patch)` create, redraw region, confirm, reject, or annotate detections (supporting optional `explanation` and `alternatives[]`).
 - `openInCatchForEdit(photoId, detectionId)` opens a stored photo in Catch with an existing region selected for visual redraw/refinement.

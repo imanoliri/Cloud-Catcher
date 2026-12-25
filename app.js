@@ -2,11 +2,13 @@ import {LEVEL_ONE,getCloudType} from './src/taxonomy.js';
 import {addDetection,addPhoto,addSession,levelProgress,locationCollections,makeDetection,makePhoto,makeSession,pendingProposals,updateDetection,updatePhoto} from './src/domain.js';
 import {parseExifMetadata} from './src/exif.js';
 import {canonicalizeLibraryMedia,createDefaultStorageProvider,downloadBlob} from './src/storage.js';
+import {DRIVE_SCOPE,DriveSyncController,requestGoogleDriveToken} from './src/drive-sync.js';
 import {DEFAULT_VISION_ENDPOINT,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
 
 const storage=createDefaultStorageProvider();
 const storageMode=storage.mode==='lifeos'?'lifeos':'browser';
 const visionConfig={endpoint:DEFAULT_VISION_ENDPOINT};
+const driveSync=storageMode==='browser'?new DriveSyncController({storage}):null;
 const views={learn:document.querySelector('#learn-view'),quiz:document.querySelector('#quiz-view'),catch:document.querySelector('#catch-view'),atlas:document.querySelector('#atlas-view'),data:document.querySelector('#data-view')};
 let activeView='learn';
 let library=null;
@@ -189,6 +191,20 @@ renderLearn();
 renderQuiz();
 
 library=await storage.loadLibrary();
+if(driveSync)await driveSync.init();
+
+async function maybeAutoSyncDrive(){
+  if(!driveSync)return;
+  const st=driveSync.getStatus();
+  if(!st.connected||!st.autoSync||!st.hasSessionToken)return;
+  try{
+    const res=await driveSync.syncNow(library,{trigger:'auto'});
+    if(res?.library&&res.status==='synced'){
+      library=res.library;
+      await storage.saveLibrary(library);
+    }
+  }catch(_){/* never fail local save due to background Drive sync */}
+}
 
 function showView(name){
   activeView=name;
@@ -321,7 +337,7 @@ async function suggestCatches(){
       names.push(s.cloudTypeId==='unknown'?'Unknown':(getCloudType(s.cloudTypeId)?.name||s.cloudTypeId));
     }
 
-    if(addedCount>0)await storage.saveLibrary(library);
+    if(addedCount>0){await storage.saveLibrary(library);void maybeAutoSyncDrive()}
     syncPreviewDetections();
 
     const kbLabel=formatBytes(result.usage?.bytesSent||prepared.bytesSent||0);
@@ -388,6 +404,7 @@ async function saveRealDetection(){
     window.dispatchEvent(new CustomEvent('cloud-catcher-saved'));
     syncPreviewDetections();
     await storage.saveLibrary(library);
+    void maybeAutoSyncDrive();
   }catch(error){
     library=previousLibrary;pendingImage.photoId=previousPhotoId;editingDetectionId=wasEditingId;
     save.disabled=false;save.textContent='Try saving again';
@@ -481,12 +498,14 @@ function wireReviewQueueHandlers(){
       const notes=card.querySelector('.review-notes')?.value??'';
       library=updateDetection(library,id,{cloudTypeId:select.value,notes,status:'confirmed',...(confidence!==undefined?{confidence}:{})});
       await storage.saveLibrary(library);
+      void maybeAutoSyncDrive();
       renderAtlas();
     });
     card.querySelector('[data-review-action="reject"]')?.addEventListener('click',async()=>{
       const notes=card.querySelector('.review-notes')?.value??'';
       library=updateDetection(library,id,{notes,status:'rejected'});
       await storage.saveLibrary(library);
+      void maybeAutoSyncDrive();
       renderAtlas();
     });
     card.querySelector('[data-review-action="redraw"]')?.addEventListener('click',()=>{
@@ -514,13 +533,168 @@ async function shareOrDownloadArchive(){
   }
   downloadBlob(blob,filename);
 }
+function driveStatusLabel(status){
+  const labels={
+    local_only:'Local only',
+    connected:'Connected',
+    backing_up:'Backing up…',
+    restoring:'Restoring…',
+    syncing:'Syncing…',
+    conflict:'Conflict needs review',
+    offline:'Offline — local edits safe',
+    auth_expired:'Reconnect required',
+  };
+  return labels[status]||status;
+}
+
+function renderDriveSection(){
+  if(storageMode==='lifeos'){
+    return `<section class="drive-panel" aria-labelledby="drive-title"><p class="eyebrow">Google Drive</p><h3 id="drive-title">Managed via LifeOS tailnet</h3><p class="muted">Drive folder sync is available in standalone browser mode. Your atlas currently uses your private LifeOS server as its single sync target so there are never two competing copies.</p></section>`;
+  }
+  const st=driveSync.getStatus();
+  const badge=`<span class="drive-badge is-${escapeHtml(st.status)}">${escapeHtml(driveStatusLabel(st.status))}</span>`;
+  const meteredNotice=st.metered?.metered?`<p class="drive-warning">Metered connection detected (${escapeHtml(st.metered.reason)}). Automatic uploads are paused; manual backup/sync remains available.</p>`:'';
+  const errNotice=st.lastError?`<div class="feedback ${st.status==='conflict'?'':'error'}"><strong>${st.status==='conflict'?'Sync conflict:':'Drive status:'}</strong> ${escapeHtml(st.lastError)}</div>`:'';
+
+  let metricsHtml='';
+  if(st.lastMetrics){
+    const m=st.lastMetrics;
+    metricsHtml=`<div class="drive-metrics">
+      <span>Manifest: <b>${formatBytes(m.manifestBytes||0)}</b></span>
+      <span>Last uploaded: <b>${formatBytes(m.totalUploadedBytes||0)}</b></span>
+      <span>Originals skipped: <b>${m.originalsSkippedCount||0}</b></span>
+      <span>Saved vs snapshot: <b>${formatBytes(m.bytesSavedVsSnapshot||0)}</b></span>
+      <span>Revision: <b>#${m.revision||0}</b></span>
+    </div>`;
+  }
+
+  let conflictsHtml='';
+  if(st.pendingConflicts?.length){
+    const fmtRegion=r=>r?.type==='rect'?`${Math.round(r.x*100)}%,${Math.round(r.y*100)}% (${Math.round(r.width*100)}×${Math.round(r.height*100)}%)`:'region';
+    const nameOf=id=>id==='unknown'?'Unknown':(getCloudType(id)?.name||id);
+    conflictsHtml=`<section class="drive-conflicts" aria-labelledby="drive-conflicts-title">
+      <h4 id="drive-conflicts-title">Concurrent edit conflicts (${st.pendingConflicts.length})</h4>
+      <p class="muted">No edits were overwritten. Choose how to resolve each conflicting detection (the original photo is never duplicated):</p>
+      ${st.pendingConflicts.map(c=>`<article class="drive-conflict-card" data-conflict-id="${escapeHtml(c.id)}">
+        <div class="drive-conflict-compare">
+          <div><strong>This browser</strong><br>${escapeHtml(nameOf(c.local.cloudTypeId))} · ${escapeHtml(c.local.status)} · ${escapeHtml(fmtRegion(c.local.region))}${c.local.notes?`<br><span class="muted">${escapeHtml(c.local.notes)}</span>`:''}</div>
+          <div><strong>Google Drive</strong><br>${escapeHtml(nameOf(c.remote.cloudTypeId))} · ${escapeHtml(c.remote.status)} · ${escapeHtml(fmtRegion(c.remote.region))}${c.remote.notes?`<br><span class="muted">${escapeHtml(c.remote.notes)}</span>`:''}</div>
+        </div>
+        <div class="toolbar">
+          <button type="button" data-resolve-choice="local">Keep local</button>
+          <button type="button" data-resolve-choice="remote">Use Drive</button>
+          <button type="button" class="primary" data-resolve-choice="keep-both">Keep both</button>
+        </div>
+      </article>`).join('')}
+    </section>`;
+  }
+
+  if(!st.connected){
+    return `<section class="drive-panel" aria-labelledby="drive-title">
+      <div class="drive-head"><div><p class="eyebrow">Optional backup & sync</p><h3 id="drive-title">Private Google Drive folder</h3></div>${badge}</div>
+      <p class="muted">Local-only by default. Connect a private visible Google Drive folder using least-privilege <code>drive.file</code> consent (${escapeHtml(DRIVE_SCOPE)}). Originals upload once as immutable files alongside a small manifest JSON. Export/Import always remains available without OAuth.</p>
+      <div class="drive-connect-grid">
+        <label>Google OAuth Client ID<input id="drive-client-id" type="text" value="${escapeHtml(st.clientId||'')}" placeholder="Optional — required for browser OAuth"></label>
+        <label>Existing Drive Folder ID<input id="drive-folder-id" type="text" placeholder="Leave blank to create 'Cloud Catcher Atlas'"></label>
+      </div>
+      <div class="toolbar">
+        <button id="drive-connect" type="button" class="primary">Connect Google Drive</button>
+      </div>
+      <div id="drive-feedback" role="status" aria-live="polite"></div>
+      ${errNotice}
+    </section>`;
+  }
+
+  const syncLine=st.lastSyncedAt?`Last synced ${escapeHtml(st.lastSyncedAt.slice(0,19).replace('T',' '))} UTC`:'Not synced yet';
+  return `<section class="drive-panel" aria-labelledby="drive-title">
+    <div class="drive-head"><div><p class="eyebrow">Optional backup & sync</p><h3 id="drive-title">${escapeHtml(st.folderName||'Cloud Catcher Atlas')}</h3><p class="muted">Folder ID: <code>${escapeHtml(st.folderId||'')}</code> · ${syncLine}</p></div>${badge}</div>
+    ${meteredNotice}
+    ${metricsHtml}
+    <div class="toolbar">
+      ${st.status==='auth_expired'?'<button id="drive-reconnect" type="button" class="primary">Reconnect Google Drive</button>':''}
+      <button id="drive-backup" type="button">Back up to Drive</button>
+      <button id="drive-restore" type="button">Restore from Drive</button>
+      <button id="drive-sync" type="button" class="primary">Sync now</button>
+      <button id="drive-disconnect" type="button">Disconnect Drive</button>
+    </div>
+    <label class="drive-toggle"><input id="drive-auto-sync" type="checkbox" ${st.autoSync?'checked':''}> Auto-sync after changes (paused on cellular/metered connections)</label>
+    <div id="drive-feedback" role="status" aria-live="polite"></div>
+    ${errNotice}
+    ${conflictsHtml}
+  </section>`;
+}
+
+function wireDriveSection(){
+  if(!driveSync)return;
+  const feedback=views.data.querySelector('#drive-feedback');
+  const setMsg=(text,isError=false)=>{
+    if(!feedback)return;
+    feedback.innerHTML=text?`<div class="feedback ${isError?'error':''}">${escapeHtml(text)}</div>`:'';
+  };
+  const connectWithOAuth=async(existingFolderId=null)=>{
+    const clientId=views.data.querySelector('#drive-client-id')?.value?.trim()||driveSync.getStatus().clientId;
+    const folderId=existingFolderId??(views.data.querySelector('#drive-folder-id')?.value?.trim()||null);
+    if(!clientId){
+      setMsg('No Google OAuth Client ID is configured yet. Enter your Client ID above, or continue using local-only storage with Export/Import.',true);
+      return;
+    }
+    try{
+      setMsg('Requesting least-privilege Google Drive consent…');
+      const token=await requestGoogleDriveToken({clientId});
+      await driveSync.connect({accessToken:token,folderId,clientId});
+      renderData();
+    }catch(error){
+      renderData();
+      const fb=views.data.querySelector('#drive-feedback');
+      if(fb)fb.innerHTML=`<div class="feedback error">${escapeHtml(error instanceof Error?error.message:'Could not connect Google Drive.')}</div>`;
+    }
+  };
+  views.data.querySelector('#drive-connect')?.addEventListener('click',()=>connectWithOAuth(null));
+  views.data.querySelector('#drive-reconnect')?.addEventListener('click',()=>connectWithOAuth(driveSync.getStatus().folderId));
+  views.data.querySelector('#drive-backup')?.addEventListener('click',async()=>{
+    try{await driveSync.backupNow(library);renderData()}catch(_){renderData()}
+  });
+  views.data.querySelector('#drive-restore')?.addEventListener('click',async()=>{
+    try{
+      const res=await driveSync.restoreNow(library);
+      library=res.library;
+      await storage.saveLibrary(library);
+      renderData();
+    }catch(_){renderData()}
+  });
+  views.data.querySelector('#drive-sync')?.addEventListener('click',async()=>{
+    try{
+      const res=await driveSync.syncNow(library,{trigger:'manual'});
+      if(res?.library){library=res.library;await storage.saveLibrary(library)}
+      renderData();
+    }catch(_){renderData()}
+  });
+  views.data.querySelector('#drive-disconnect')?.addEventListener('click',async()=>{
+    await driveSync.disconnect();
+    renderData();
+  });
+  views.data.querySelector('#drive-auto-sync')?.addEventListener('change',async e=>{
+    await driveSync.setAutoSync(Boolean(e.target.checked));
+    renderData();
+  });
+  views.data.querySelectorAll('.drive-conflict-card').forEach(card=>{
+    const cid=card.dataset.conflictId;
+    card.querySelectorAll('[data-resolve-choice]').forEach(btn=>btn.addEventListener('click',async()=>{
+      const res=await driveSync.resolveConflict(library,cid,btn.dataset.resolveChoice);
+      library=res.library;
+      await storage.saveLibrary(library);
+      renderData();
+    }));
+  });
+}
+
 function renderData(){
   const proposed=library.detections.filter(d=>d.status==='proposed').length;
   const approxBytes=new Blob([JSON.stringify(canonicalizeLibraryMedia(library))]).size;
   const heading=storageMode==='lifeos'?'Connected to private LifeOS tailnet atlas':'Stored privately in this browser';
   const desc=storageMode==='lifeos'?'Photos and observations sync to your private LifeOS server over your tailnet. You can still export a self-contained JSON backup or return to LifeOS anytime.':'Your atlas and photos stay on this device. Export opens your system share/save dialog, where you can choose Google Drive. Import opens the system file picker, where you can browse Drive and select a backup.';
   const backBtn=storageMode==='lifeos'?'<a class="button" href="/">Back to LifeOS</a>':'';
-  views.data.innerHTML=`<div class="panel"><p class="eyebrow">Your data</p><h2>${heading}</h2><p>${desc}</p><div class="toolbar"><button id="export" class="primary">Export / save backup</button><label class="button file-label">Import from files / Drive<input id="import" type="file" accept="application/json,.json"></label>${backBtn}</div><p id="import-status" role="status"></p><p><b>${library.photos.length}</b> photos · <b>${library.detections.length}</b> detections · <b>${proposed}</b> awaiting confirmation</p><p class="muted" id="storage-quota-note">Atlas footprint: ${formatBytes(approxBytes)}</p></div>`;
+  views.data.innerHTML=`<div class="panel"><p class="eyebrow">Your data</p><h2>${heading}</h2><p>${desc}</p><div class="toolbar"><button id="export" class="primary">Export / save backup</button><label class="button file-label">Import from files / Drive<input id="import" type="file" accept="application/json,.json"></label>${backBtn}</div><p id="import-status" role="status"></p><p><b>${library.photos.length}</b> photos · <b>${library.detections.length}</b> detections · <b>${proposed}</b> awaiting confirmation</p><p class="muted" id="storage-quota-note">Atlas footprint: ${formatBytes(approxBytes)}</p>${renderDriveSection()}</div>`;
   if(navigator.storage?.estimate){
     navigator.storage.estimate().then(est=>{
       const note=views.data.querySelector('#storage-quota-note');
@@ -529,6 +703,7 @@ function renderData(){
   }
   views.data.querySelector('#export').addEventListener('click',shareOrDownloadArchive);
   views.data.querySelector('#import').addEventListener('change',async e=>{const file=e.target.files?.[0];if(!file)return;const status=views.data.querySelector('#import-status');try{library=await storage.importArchive(file);library=await storage.saveLibrary(library);renderData()}catch(error){status.textContent=error instanceof Error?error.message:'The archive could not be imported.';e.target.value=''}});
+  wireDriveSection();
 }
 
 async function openInCatchForEdit(photoId,detectionId=null){
@@ -560,6 +735,7 @@ async function importCloudPhotos({session=null,defaults={},catches=[]}){
     results.push({photo,detections});
   }
   await storage.saveLibrary(library);
+  void maybeAutoSyncDrive();
   if(activeView==='atlas')renderAtlas();
   if(activeView==='data')renderData();
   return structuredClone({session:sessionRecord,results,summary:{photos:results.length,detections:results.reduce((sum,result)=>sum+result.detections.length,0)}});
@@ -573,8 +749,16 @@ window.cloudCatcher={
   configureVision:({endpoint}={})=>{if(typeof endpoint==='string'&&endpoint.trim())visionConfig.endpoint=endpoint.trim();return{...visionConfig}},
   openInCatchForEdit,
   importCloudPhotos,
-  addPhoto:async data=>{const p=makePhoto(data);library=addPhoto(library,p);await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();return structuredClone(p)},
-  updatePhoto:async(id,patch)=>{library=updatePhoto(library,id,patch);await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();return structuredClone(library.photos.find(p=>p.id===id))},
-  addDetection:async data=>{const d=makeDetection(data);library=addDetection(library,d);await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();return structuredClone(d)},
-  updateDetection:async(id,patch)=>{library=updateDetection(library,id,patch);await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();return structuredClone(library.detections.find(d=>d.id===id))},
+  getDriveStatus:()=>driveSync?driveSync.getStatus():{status:'lifeos_managed',connected:false},
+  connectDrive:async opts=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const st=await driveSync.connect(opts);if(activeView==='data')renderData();return st},
+  backupToDrive:async()=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const res=await driveSync.backupNow(library);if(activeView==='data')renderData();return res},
+  restoreFromDrive:async()=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const res=await driveSync.restoreNow(library);library=res.library;await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();if(activeView==='data')renderData();return res},
+  syncDrive:async(opts={})=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const res=await driveSync.syncNow(library,opts);if(res?.library){library=res.library;await storage.saveLibrary(library)}if(activeView==='atlas')renderAtlas();if(activeView==='data')renderData();return res},
+  resolveDriveConflict:async(conflictId,choice)=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const res=await driveSync.resolveConflict(library,conflictId,choice);library=res.library;await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();if(activeView==='data')renderData();return res},
+  setDriveAutoSync:async enabled=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const st=await driveSync.setAutoSync(enabled);if(activeView==='data')renderData();return st},
+  disconnectDrive:async()=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const st=await driveSync.disconnect();if(activeView==='data')renderData();return st},
+  addPhoto:async data=>{const p=makePhoto(data);library=addPhoto(library,p);await storage.saveLibrary(library);void maybeAutoSyncDrive();if(activeView==='atlas')renderAtlas();return structuredClone(p)},
+  updatePhoto:async(id,patch)=>{library=updatePhoto(library,id,patch);await storage.saveLibrary(library);void maybeAutoSyncDrive();if(activeView==='atlas')renderAtlas();return structuredClone(library.photos.find(p=>p.id===id))},
+  addDetection:async data=>{const d=makeDetection(data);library=addDetection(library,d);await storage.saveLibrary(library);void maybeAutoSyncDrive();if(activeView==='atlas')renderAtlas();return structuredClone(d)},
+  updateDetection:async(id,patch)=>{library=updateDetection(library,id,patch);await storage.saveLibrary(library);void maybeAutoSyncDrive();if(activeView==='atlas')renderAtlas();return structuredClone(library.detections.find(d=>d.id===id))},
 };
