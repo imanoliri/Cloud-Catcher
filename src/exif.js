@@ -1,4 +1,4 @@
-// Zero-dependency JPEG APP1 EXIF timestamp and GPS parser.
+// Zero-dependency JPEG APP1 EXIF timestamp, GPS, and orientation parser + metadata stripper.
 
 function ascii(view, start, length) {
   let out = '';
@@ -43,6 +43,12 @@ function readAsciiTag(view, tiffStart, entry) {
   return ascii(view, start, entry.count).trim();
 }
 
+function readShortTag(view, entry, littleEndian) {
+  if (!entry || entry.type !== 3 || entry.count < 1) return null;
+  if (entry.valueOffset + 2 > view.byteLength) return null;
+  return view.getUint16(entry.valueOffset, littleEndian);
+}
+
 function parseExifDate(raw) {
   const match = /^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(String(raw || '').trim());
   if (!match) return '';
@@ -84,6 +90,14 @@ export function parseExifMetadata(buffer) {
 
       let observedAt = '';
       let gps = null;
+      let orientation = null;
+
+      const orientEntry = ifd0.find(e => e.tag === 0x0112);
+      const parsedOrient = readShortTag(view, orientEntry, littleEndian);
+      if (parsedOrient != null && parsedOrient >= 1 && parsedOrient <= 8) {
+        orientation = parsedOrient;
+      }
+
       const dt0 = ifd0.find(e => e.tag === 0x0132);
       if (dt0) observedAt = parseExifDate(readAsciiTag(view, tiffStart, dt0));
 
@@ -110,9 +124,112 @@ export function parseExifMetadata(buffer) {
           }
         }
       }
-      return { ...(observedAt ? { observedAt } : {}), ...(gps ? { gps } : {}) };
+      return {
+        ...(observedAt ? { observedAt } : {}),
+        ...(gps ? { gps } : {}),
+        ...(orientation != null ? { orientation } : {}),
+      };
     }
     pos += 2 + len;
   }
   return {};
+}
+
+function asUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  return new Uint8Array(0);
+}
+
+/**
+ * Returns true if a JPEG byte buffer contains an APP1 Exif segment.
+ */
+export function hasExifMetadata(input) {
+  const bytes = asUint8Array(input);
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 2;
+  while (pos + 4 <= bytes.byteLength) {
+    if (bytes[pos] !== 0xff) break;
+    let markerPos = pos + 1;
+    while (markerPos < bytes.byteLength && bytes[markerPos] === 0xff) markerPos++;
+    if (markerPos >= bytes.byteLength) break;
+    const marker = bytes[markerPos];
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      pos = markerPos + 1;
+      continue;
+    }
+    if (markerPos + 3 > bytes.byteLength) break;
+    const len = view.getUint16(markerPos + 1, false);
+    if (len < 2 || markerPos + 1 + len > bytes.byteLength) break;
+    if (marker === 0xe1 && ascii(view, markerPos + 3, 6) === 'Exif') return true;
+    pos = markerPos + 1 + len;
+  }
+  return false;
+}
+
+/**
+ * Strips JPEG APP1-APP15 (0xFFE1..0xFFEF) and COM (0xFFFE) metadata segments while
+ * preserving SOI, APP0 (JFIF), DQT, DHT, SOF, SOS, and image entropy data.
+ * Non-JPEG byte buffers are returned unchanged.
+ */
+export function stripJpegMetadata(input) {
+  const bytes = asUint8Array(input);
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return bytes;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const chunks = [bytes.subarray(0, 2)];
+  let pos = 2;
+
+  while (pos < bytes.byteLength) {
+    if (bytes[pos] !== 0xff) {
+      chunks.push(bytes.subarray(pos));
+      break;
+    }
+    let markerPos = pos + 1;
+    while (markerPos < bytes.byteLength && bytes[markerPos] === 0xff) markerPos++;
+    if (markerPos >= bytes.byteLength) {
+      chunks.push(bytes.subarray(pos));
+      break;
+    }
+    const marker = bytes[markerPos];
+    // Start of scan or end of image: copy remainder verbatim.
+    if (marker === 0xda || marker === 0xd9) {
+      chunks.push(bytes.subarray(pos));
+      break;
+    }
+    // Standalone markers without length field.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      chunks.push(bytes.subarray(pos, markerPos + 1));
+      pos = markerPos + 1;
+      continue;
+    }
+    if (markerPos + 3 > bytes.byteLength) {
+      chunks.push(bytes.subarray(pos));
+      break;
+    }
+    const len = view.getUint16(markerPos + 1, false);
+    const segmentEnd = markerPos + 1 + len;
+    if (len < 2 || segmentEnd > bytes.byteLength) {
+      chunks.push(bytes.subarray(pos));
+      break;
+    }
+    const isMetadata = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+    if (!isMetadata) {
+      chunks.push(bytes.subarray(pos, segmentEnd));
+    }
+    pos = segmentEnd;
+  }
+
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }

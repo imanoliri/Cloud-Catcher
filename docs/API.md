@@ -10,6 +10,7 @@ The programmatic in-page interface remains `window.cloudCatcher`:
 - `getCloudTypes()` returns the Level 1 taxonomy.
 - `getProgress(location?)` returns confirmed Level 1 progress.
 - `getStorageMode()` returns `'lifeos'` or `'browser'`.
+- `configureVision({endpoint})` overrides the server-side vision adapter endpoint (default `/.netlify/functions/suggest-clouds`; no API keys ever live in browser code).
 - `addPhoto(data)` and `updatePhoto(id, patch)` create or edit photo metadata.
 - `addDetection(data)` and `updateDetection(id, patch)` create, redraw region, confirm, reject, or annotate detections (supporting optional `explanation` and `alternatives[]`).
 - `openInCatchForEdit(photoId, detectionId)` opens a stored photo in Catch with an existing region selected for visual redraw/refinement.

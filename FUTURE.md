@@ -61,7 +61,9 @@ This document tracks remaining future journeys for Cloud Catcher beyond the comp
 
 ## Priority 2 — Make AI assistance a first-class product flow
 
-### F6 — “What is this cloud?”
+### F6 — “What is this cloud?” (Pilot implemented)
+
+**Status:** Single-photo pilot implemented via `src/vision-schema.js`, `src/vision.js`, `server/vision-adapter.mjs`, and `netlify/functions/suggest-clouds.mjs`. Sends only an orientation-corrected, resized, EXIF/GPS-stripped JPEG copy on explicit **Suggest catches** tap; saves results strictly as `proposed` (including `unknown`). Live inference requires server-side `OPENAI_API_KEY`.
 
 **Goal:** Upload/capture one image and have Cloud Catcher propose cloud genera automatically.
 

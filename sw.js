@@ -27,7 +27,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.includes('/api/')) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.includes('/api/') || url.pathname.startsWith('/.netlify/')) return;
 
   event.respondWith(
     fetch(req)

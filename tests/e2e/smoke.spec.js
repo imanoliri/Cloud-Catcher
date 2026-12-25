@@ -62,7 +62,10 @@ test('mobile learn and quiz flows are stable',async({page})=>{
   await expect(choices).toHaveCount(4);
   const first=await choices.nth(0).boundingBox();
   const second=await choices.nth(1).boundingBox();
-  const answerGap=(second?.y??0)-((first?.y??0)+(first?.height??0));
+  const sideBySide=Math.abs((second?.y??0)-(first?.y??0))<8;
+  const answerGap=sideBySide
+    ?(second?.x??0)-((first?.x??0)+(first?.width??0))
+    :(second?.y??0)-((first?.y??0)+(first?.height??0));
   expect(answerGap).toBeGreaterThan(8);
 
   await choices.first().click();
@@ -252,4 +255,91 @@ test('LifeOS storage mode reads and writes /api/clouds/library when ?storage=lif
   await expect(page.getByRole('heading',{name:'Connected to private LifeOS tailnet atlas'})).toBeVisible();
   await page.getByRole('button',{name:'Atlas'}).click();
   await expect(page.getByRole('heading',{name:/Needs Review \(1\)/})).toBeVisible();
+});
+
+test('vision pilot suggests proposed crops with EXIF stripped, handles unknown, retry dedupe, and errors without blocking manual catch',async({page})=>{
+  const capturedRequests=[];
+  let mode='suggest';
+  await page.route('**/.netlify/functions/suggest-clouds',async route=>{
+    const payload=JSON.parse(route.request().postData()||'{}');
+    capturedRequests.push(payload);
+    if(mode==='unconfigured'){
+      return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'vision_unconfigured',message:'Cloud vision pilot is not configured on this server.'})});
+    }
+    if(mode==='no-cloud'){
+      return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({schemaVersion:'1',requestId:payload.requestId,deduplicated:false,skySummary:'Clear blue sky with no clouds.',hasClouds:false,status:'no_clouds',suggestions:[],usage:{bytesSent:1024,estimatedCostUsd:0}})});
+    }
+    return route.fulfill({
+      status:200,
+      contentType:'application/json',
+      body:JSON.stringify({
+        schemaVersion:'1',
+        requestId:payload.requestId,
+        deduplicated:false,
+        skySummary:'Puffy cumulus and one ambiguous patch.',
+        hasClouds:true,
+        status:'suggested',
+        suggestions:[
+          {cloudTypeId:'cumulus',confidence:.86,region:{type:'rect',x:.12,y:.15,width:.45,height:.38},alternatives:['stratocumulus'],rationale:'Flat-based puffy heap.'},
+          {cloudTypeId:'unknown',confidence:.34,region:{type:'rect',x:.6,y:.18,width:.3,height:.28},alternatives:['cirrus','cirrostratus'],rationale:'Too hazy to classify automatically.'},
+        ],
+        usage:{inputTokens:765,outputTokens:120,bytesSent:2048,estimatedCostUsd:.0005},
+      }),
+    });
+  });
+
+  await page.getByRole('button',{name:'Catch'}).click();
+  await page.locator('#photo-file').setInputFiles({name:'vision-sky.svg',mimeType:'image/svg+xml',buffer:Buffer.from(tinySvg)});
+  await expect(page.locator('#suggest-catches')).toBeVisible();
+
+  // Unconfigured error state stays calm and leaves manual flow usable
+  mode='unconfigured';
+  await page.locator('#suggest-catches').click();
+  await expect(page.locator('#upload-feedback')).toContainText('Suggestions unavailable');
+  await expect(page.locator('#retry-suggest-catches')).toBeVisible();
+
+  // Switch to valid suggestions response and click Retry (reuses prepared requestId)
+  mode='suggest';
+  await page.locator('#retry-suggest-catches').click();
+  await expect(page.locator('#upload-feedback')).toContainText('2 proposed suggestions');
+  await expect(page.locator('#upload-feedback')).toContainText('EXIF/GPS stripped');
+  expect(capturedRequests[0].imageDataUrl).toMatch(/^data:image\/jpeg;base64,/);
+  expect(capturedRequests[1].requestId).toBe(capturedRequests[0].requestId);
+
+  // Original photo persisted ONCE in IndexedDB, both boxes overlaid as proposed
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
+  await expect(page.locator('.existing-region.is-proposed')).toHaveCount(2);
+
+  // Calling Suggest catches again on the same photo deduplicates without adding duplicate detections
+  await page.locator('#suggest-catches').click();
+  await expect(page.locator('#upload-feedback')).toContainText('deduplicated');
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
+
+  // Viewport overflow check on Catch
+  const catchOverflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(catchOverflow).toBeLessThanOrEqual(1);
+
+  // Review queue in Atlas: progress stays 0/10 until manual confirmation
+  await page.locator('#open-needs-review').click();
+  await expect(page.getByRole('heading',{name:/Needs Review \(2\)/})).toBeVisible();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('0/10');
+
+  // Unknown card cannot be confirmed until a genus or alternative pill is picked
+  const unknownCard=page.locator('.review-card.is-unknown');
+  await expect(unknownCard.locator('.unknown-badge')).toContainText('Unknown genus');
+  await expect(unknownCard.locator('[data-review-action="confirm"]')).toBeDisabled();
+  await unknownCard.locator('[data-alt-genus="cirrus"]').click();
+  await expect(unknownCard.locator('[data-review-action="confirm"]')).toBeEnabled();
+  await unknownCard.locator('[data-review-action="confirm"]').click();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('1/10');
+
+  // Confirm cumulus card
+  await page.locator('.review-card [data-review-action="confirm"]').click();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('2/10');
+  await expect(page.locator('.review-queue')).toHaveCount(0);
+
+  // Zero horizontal overflow on Atlas too
+  const atlasOverflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(atlasOverflow).toBeLessThanOrEqual(1);
 });
