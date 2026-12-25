@@ -14,6 +14,7 @@ Status reflects the current application (`main`).
 | Complete Level 1/location | Partial | Unique confirmed genera are counted globally and by exact location. | No Level 2, celebration, or location alias normalization. |
 | Sessions | Partial | Domain and batch import support sessions. | No session-management UI. |
 | Export and restore (`F5`) | Works | Shows approximate atlas size and storage quota when supported; Export opens the system share/save sheet (or downloads JSON); Import uses the system file picker. | Large libraries remain subject to device storage quotas. |
+| Optional Google Drive backup & sync (`F12`) | Works (opt-in) | Private visible Drive folder (`drive.file` scope), manifest + immutable originals (zero re-upload of unchanged photos), transfer metrics, cellular auto-sync guard, 3-way conflict UI (`Keep local` / `Use Drive` / `Keep both`), offline & revoked-consent recovery, and non-destructive disconnect. | Requires configuring a Google OAuth Client ID for live browser sign-in; LifeOS tailnet mode keeps LifeOS as the single sync master. |
 | Keep data across deployments | Works | IndexedDB remains on the same site origin across static deployments; when served under LifeOS (`/cloud-catcher/`), `LifeOsStorageProvider` syncs with the private tailnet atlas. | Unlinked browser origins do not share IndexedDB. |
 
 ## Verified rules

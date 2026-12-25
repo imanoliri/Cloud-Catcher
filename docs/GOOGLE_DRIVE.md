@@ -1,15 +1,23 @@
 # Google Drive storage
 
-`GoogleDriveStorageProvider` in `src/storage.js` is a future optional provider for the same logical atlas currently stored in IndexedDB. It stores one `cloud-catcher-library.json` file in Drive and can optionally target a specific folder ID. It is not wired into the MVP UI and nothing is uploaded automatically.
+`GoogleDriveStorageProvider` (`src/storage.js`) and `DriveSyncController` (`src/drive-sync.js`) provide optional private backup and conflict-safe two-device synchronization for the **same logical atlas** stored locally in IndexedDB (`BrowserStorageProvider`).
 
-The provider intentionally does not own OAuth. A caller supplies a Google OAuth access token with Drive file permissions and may supply a folder ID:
+## Ownership & architecture
+
+- **Local-only by default:** No Drive requests run unless the user explicitly connects.
+- **Least privilege:** Uses `https://www.googleapis.com/auth/drive.file` scope with one private visible folder (`Cloud Catcher Atlas`, or an explicit user-provided folder ID). OAuth tokens live in memory only and are never written to IndexedDB, `localStorage`, or Git.
+- **Manifest + immutable originals:** Instead of re-uploading a whole photo archive JSON on every edit, original photos upload **once** as immutable files (`cloud-catcher-photo-<id>.<ext>` tagged with `appProperties.cloudCatcherKind=original` and SHA-256 `cloudCatcherMediaHash`), while metadata/detections sync in a tiny `cloud-catcher-manifest.json` with optimistic revision checks. Legacy `cloud-catcher-library.json` snapshots remain supported for fallback reads and explicit `saveSnapshot()`.
+- **Conflict-safe 3-way merge:** Unions sessions, photos, detections, and albums by stable UUID (zero duplicate originals). Disjoint edits merge cleanly; concurrent edits on the same detection ID **never silently overwrite** — local edits stay safe and the Data screen presents **Keep local**, **Use Drive**, and **Keep both**.
+- **Metered-connection guard:** Auto-sync defaults to **OFF** and automatically pauses on cellular / `saveData` connections. Explicit manual backup/restore/sync remain user-controlled.
+- **Recovery & disconnection:** Revoked consent (`401`/`403`) or lost network transitions cleanly to `Reconnect required` / `Offline — local edits safe` without touching IndexedDB. Disconnecting Drive removes only the sync binding; local catches remain intact. JSON export/import remains available without OAuth.
+- **LifeOS coexistence:** When served via LifeOS (`/cloud-catcher/` or `?storage=lifeos`), `LifeOsStorageProvider` remains the single sync target so there are never two competing clouds.
+
+## Programmatic API
 
 ```js
 const provider = new GoogleDriveStorageProvider({ accessToken, folderId });
-const library = await provider.loadLibrary();
-await provider.saveLibrary(library);
+const loaded = await provider.loadLibrary({ localPhotosById });
+const saved = await provider.saveLibrary(loaded, { expectedRevision });
 ```
 
-This keeps authentication replaceable and prevents Cloud Catcher data from becoming coupled to Google. The portable JSON export remains the recovery path even when Drive sync is enabled.
-
-A future UI integration should use Google Identity Services, explicit user consent and clear conflict handling. It must not display Drive and browser records as two independent or silently merged atlases. The browser copy should act as the offline cache for one logical user-owned library, with export remaining the recovery path.
+On the page, `window.cloudCatcher` exposes `getDriveStatus`, `connectDrive`, `backupToDrive`, `restoreFromDrive`, `syncDrive`, `resolveDriveConflict`, `setDriveAutoSync`, and `disconnectDrive`.

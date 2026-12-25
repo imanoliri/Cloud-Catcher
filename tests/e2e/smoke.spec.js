@@ -343,3 +343,149 @@ test('vision pilot suggests proposed crops with EXIF stripped, handles unknown, 
   const atlasOverflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
   expect(atlasOverflow).toBeLessThanOrEqual(1);
 });
+
+function createSharedMockDrive(){
+  const files=new Map();
+  let seq=1;
+  let revoked=false;
+  const parseMultipartBuf=(rawBuf,contentType)=>{
+    const m=/boundary=([^;\s]+)/i.exec(String(contentType||''));
+    const delim=Buffer.from(`--${m[1]}`);
+    const parts=[];
+    let start=rawBuf.indexOf(delim);
+    while(start!==-1){
+      start+=delim.length;
+      if(rawBuf.subarray(start,start+2).toString()==='--')break;
+      if(rawBuf.subarray(start,start+2).toString()==='\r\n')start+=2;
+      const next=rawBuf.indexOf(delim,start);
+      if(next===-1)break;
+      let part=rawBuf.subarray(start,next);
+      if(part.subarray(part.length-2).toString()==='\r\n')part=part.subarray(0,part.length-2);
+      const sep=part.indexOf(Buffer.from('\r\n\r\n'));
+      if(sep!==-1)parts.push(part.subarray(sep+4));
+      start=next;
+    }
+    return{meta:JSON.parse(parts[0].toString('utf8')),data:parts[1]};
+  };
+  return{
+    setRevoked:v=>{revoked=v},
+    attach:async context=>{
+      await context.route('https://www.googleapis.com/**',async route=>{
+        if(revoked)return route.fulfill({status:401,contentType:'application/json',body:JSON.stringify({error:'revoked'})});
+        const req=route.request();
+        const url=new URL(req.url());
+        const method=req.method();
+        if(method==='GET'&&url.pathname==='/drive/v3/files'){
+          const q=url.searchParams.get('q')||'';
+          const items=[...files.values()].filter(f=>{
+            if(q.includes("mimeType='application/vnd.google-apps.folder'")&&f.mimeType!=='application/vnd.google-apps.folder')return false;
+            const nm=/name='([^']+)'/.exec(q);
+            if(nm&&f.name!==nm[1])return false;
+            const pm=/'([^']+)' in parents/.exec(q);
+            if(pm&&!(f.parents||[]).includes(pm[1]))return false;
+            if(q.includes("cloudCatcherKind' and value='original'")&&f.appProperties?.cloudCatcherKind!=='original')return false;
+            return true;
+          }).map(({content,...m})=>m);
+          return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({files:items})});
+        }
+        if(method==='POST'&&url.pathname==='/drive/v3/files'){
+          const meta=JSON.parse(req.postData()||'{}');
+          const id=`gdrive-${String(seq++).padStart(4,'0')}`;
+          files.set(id,{id,...meta,modifiedTime:new Date().toISOString(),content:null});
+          return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({id,name:meta.name})});
+        }
+        if(url.pathname.startsWith('/upload/drive/v3/files')){
+          const {meta,data}=parseMultipartBuf(req.postDataBuffer(),req.headers()['content-type']);
+          const existingId=method==='PATCH'?decodeURIComponent(url.pathname.split('/').pop()):null;
+          const id=existingId||`gdrive-${String(seq++).padStart(4,'0')}`;
+          const prev=files.get(id)||{};
+          const rec={...prev,...meta,id,size:String(data.byteLength),modifiedTime:new Date().toISOString(),content:data};
+          files.set(id,rec);
+          const {content,...out}=rec;
+          return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(out)});
+        }
+        if(method==='GET'&&url.pathname.startsWith('/drive/v3/files/')){
+          const id=decodeURIComponent(url.pathname.split('/').pop());
+          const f=files.get(id);
+          if(!f)return route.fulfill({status:404,body:'missing'});
+          if(url.searchParams.get('alt')==='media'){
+            return route.fulfill({status:200,contentType:f.mimeType||'application/octet-stream',body:f.content});
+          }
+          const {content,...m}=f;
+          return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(m)});
+        }
+        return route.fulfill({status:400,body:'unexpected'});
+      });
+    },
+  };
+}
+
+test('Google Drive two-profile backup, restore, conflict resolution, revoked consent, and disconnect preserve local atlas',async({browser})=>{
+  const drive=createSharedMockDrive();
+  const ctxA=await browser.newContext({baseURL:'http://127.0.0.1:4173'});
+  const ctxB=await browser.newContext({baseURL:'http://127.0.0.1:4173'});
+  await drive.attach(ctxA);
+  await drive.attach(ctxB);
+  const pageA=await ctxA.newPage();
+  const pageB=await ctxB.newPage();
+  const imgUrl=`data:image/svg+xml,${encodeURIComponent(tinySvg)}`;
+
+  try{
+    await pageA.goto('/');
+    await pageB.goto('/');
+
+    // Profile A creates a photo + detection, connects Drive, backs up
+    const photoAndDet=await pageA.evaluate(async imageDataUrl=>{
+      const r=await window.cloudCatcher.importCloudPhotos({
+        defaults:{location:'San Sebastián',source:'playwright'},
+        catches:[{originalName:'drive-sky.svg',imageDataUrl,detections:[{cloudTypeId:'cumulus',confidence:.85,status:'proposed',notes:'base note',region:{type:'rect',x:.1,y:.1,width:.5,height:.4}}]}],
+      });
+      return{photoId:r.results[0].photo.id,detId:r.results[0].detections[0].id};
+    },imgUrl);
+
+    const stA=await pageA.evaluate(()=>window.cloudCatcher.connectDrive({accessToken:'tok-test'}));
+    expect(stA.connected).toBe(true);
+    await pageA.evaluate(()=>window.cloudCatcher.backupToDrive());
+
+    await pageA.getByRole('button',{name:'Data'}).click();
+    await expect(pageA.locator('.drive-metrics')).toContainText('Manifest:');
+    await expect(pageA.locator('.drive-metrics')).toContainText('Revision:');
+    const dataOverflow=await pageA.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+    expect(dataOverflow).toBeLessThanOrEqual(1);
+
+    // Profile B connects to same folder and restores cleanly
+    await pageB.evaluate(folderId=>window.cloudCatcher.connectDrive({accessToken:'tok-test',folderId}),stA.folderId);
+    await pageB.evaluate(()=>window.cloudCatcher.restoreFromDrive());
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(1);
+
+    // Both edit the SAME detection concurrently -> Conflict UI on Profile B, resolved with Keep both
+    await pageA.evaluate(id=>window.cloudCatcher.updateDetection(id,{region:{type:'rect',x:.2,y:.2,width:.45,height:.35},notes:'A edit'}),photoAndDet.detId);
+    await pageB.evaluate(id=>window.cloudCatcher.updateDetection(id,{region:{type:'rect',x:.05,y:.15,width:.55,height:.45},notes:'B edit'}),photoAndDet.detId);
+    await pageA.evaluate(()=>window.cloudCatcher.syncDrive());
+    await pageB.evaluate(()=>window.cloudCatcher.syncDrive());
+
+    await pageB.getByRole('button',{name:'Data'}).click();
+    await expect(pageB.locator('.drive-conflicts')).toBeVisible();
+    await expect(pageB.locator('.drive-conflict-card')).toContainText('B edit');
+    await expect(pageB.locator('.drive-conflict-card')).toContainText('A edit');
+    await pageB.locator('.drive-conflict-card [data-resolve-choice="keep-both"]').click();
+    await expect(pageB.locator('.drive-conflicts')).toHaveCount(0);
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
+
+    // Simulate revoked consent (401) -> auth_expired status, local atlas intact
+    drive.setRevoked(true);
+    await pageB.locator('#drive-sync').click();
+    await expect(pageB.locator('.drive-badge')).toContainText('Reconnect required');
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+
+    // Disconnect clears binding without deleting local atlas
+    await pageB.locator('#drive-disconnect').click();
+    await expect(pageB.locator('.drive-badge')).toContainText('Local only');
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+  }finally{
+    await ctxA.close();
+    await ctxB.close();
+  }
+});

@@ -34,7 +34,7 @@ The domain contains hierarchical cloud types, optional sessions, photos, normali
 
 On first load, a legacy `cloud-catcher-library` localStorage value is validated, saved into IndexedDB and removed. The library contains data-URL originals plus normalized crop regions, making export/import self-contained without duplicating image bytes. A stored snippet is retained only as a legacy fallback when its original is unavailable. Browser quotas still vary, so the Data screen warns users to export backups. No automatic cross-device synchronization exists.
 
-`GoogleDriveStorageProvider` demonstrates the future provider boundary but is not wired into the UI. A future Drive feature must preserve a single logical atlas, explicit ownership, conflict handling and offline operation; it must not introduce a second silently merged collection.
+`GoogleDriveStorageProvider` (`src/storage.js`) and `DriveSyncController` (`src/drive-sync.js`) implement optional private Drive-folder backup and conflict-safe two-device sync using a lightweight manifest plus immutable one-file-per-original storage (preserving one logical atlas, offline durability, explicit conflict resolution, and non-destructive disconnect). When running under LifeOS (`/cloud-catcher/`), `LifeOsStorageProvider` remains the single sync master.
 
 ## Local automation API
 

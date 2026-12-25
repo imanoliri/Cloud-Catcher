@@ -128,7 +128,9 @@ This document tracks remaining future journeys for Cloud Catcher beyond the comp
 - Atlas offers three first-class browsing dimensions: place (map), time (timeline grouped by day/month/year) and cloud type (all observations under each genus).
 - Every visualization links back to the underlying browsable photos and detections; maps and charts never become dead-end summaries.
 
-### F12 — Optional Google Drive backup and synchronization
+### F12 — Optional Google Drive backup and synchronization (Implemented)
+
+**Status:** Implemented via `GoogleDriveStorageProvider` (`src/storage.js`) and `DriveSyncController` (`src/drive-sync.js`) with manifest + immutable originals, `drive.file` consent, conflict UI (`Keep local` / `Use Drive` / `Keep both`), metered guard, and offline/revoked-consent recovery. Live browser OAuth requires configuring a Google OAuth Client ID.
 
 **Goal:** Carry the same user-owned atlas across devices without creating a second collection.
 
