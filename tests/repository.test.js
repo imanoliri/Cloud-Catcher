@@ -27,3 +27,17 @@ test('deployment is static and has no hosted atlas persistence',async()=>{
   assert.doesNotMatch(app,/fetch\(`?\/api\//);
   assert.match(app,/importCloudPhotos/);
 });
+
+test('vision pilot keeps credentials server-side and stores no photos on host',async()=>{
+  for(const rel of ['../app.js','../index.html','../src/vision.js','../src/vision-schema.js','../src/exif.js']){
+    const text=await readFile(new URL(rel,import.meta.url),'utf8');
+    assert.doesNotMatch(text,/OPENAI_API_KEY/,rel);
+    assert.doesNotMatch(text,/sk-[A-Za-z0-9]{16,}/,rel);
+  }
+  const adapter=await readFile(new URL('../server/vision-adapter.mjs',import.meta.url),'utf8');
+  const fn=await readFile(new URL('../netlify/functions/suggest-clouds.mjs',import.meta.url),'utf8');
+  for(const [name,text] of [['vision-adapter',adapter],['suggest-clouds',fn]]){
+    assert.doesNotMatch(text,/netlify\/blobs|writeFile|appendFile/i,name);
+  }
+  assert.match(adapter,/store:\s*false/);
+});

@@ -85,12 +85,12 @@ async function renderDetectionModal(detId){
     }
   }
 
-  const name=type?.name||det.cloudTypeId;
+  const name=det.cloudTypeId==='unknown'?'Unknown cloud':(type?.name||det.cloudTypeId);
   img.alt=`${name} cloud observation`;
   dialog.querySelector('h2').textContent=name;
   const confText=det.confidence==null?'':` · ${Math.round(det.confidence*100)}%`;
-  dialog.querySelector('.atlas-lightbox-code').textContent=`${type?.code||''} · ${type?.family||''} · ${photo.location||'Unknown'}${confText}`;
-  dialog.querySelector('.atlas-lightbox-summary').textContent=det.explanation||type?.summary||'';
+  dialog.querySelector('.atlas-lightbox-code').textContent=`${type?.code||'?'} · ${type?.family||'unclassified'} · ${photo.location||'Unknown'}${confText}`;
+  dialog.querySelector('.atlas-lightbox-summary').textContent=det.explanation||type?.summary||'Choose one of the ten cloud genera before confirming.';
   dialog.querySelector('.atlas-lightbox-status').textContent=det.status==='proposed'
     ?`Proposed observation · ${photo.observedAt?.slice(0,10)||''} · ${det.source||'ai'}`
     :`Confirmed catch · ${photo.observedAt?.slice(0,10)||''} · ${det.source||'manual'}`;
@@ -138,6 +138,13 @@ async function renderDetectionModal(detId){
   const editRow=document.createElement('div');
   editRow.className='atlas-detail-edit';
   const typeSelect=document.createElement('select');
+  if(det.cloudTypeId==='unknown'){
+    const placeholder=document.createElement('option');
+    placeholder.value='';
+    placeholder.textContent='Choose cloud genus…';
+    placeholder.selected=true;
+    typeSelect.appendChild(placeholder);
+  }
   types.forEach(c=>{
     const opt=document.createElement('option');
     opt.value=c.id;
@@ -158,7 +165,10 @@ async function renderDetectionModal(detId){
   confirmBtn.type='button';
   confirmBtn.className='primary';
   confirmBtn.textContent=det.status==='proposed'?'Confirm':'Save changes';
+  confirmBtn.disabled=!typeSelect.value;
+  typeSelect.addEventListener('change',()=>{confirmBtn.disabled=!typeSelect.value});
   confirmBtn.addEventListener('click',async()=>{
+    if(!typeSelect.value)return;
     await window.cloudCatcher.updateDetection(det.id,{cloudTypeId:typeSelect.value,notes:notesInput.value,status:'confirmed'});
     await renderDetectionModal(det.id);
   });

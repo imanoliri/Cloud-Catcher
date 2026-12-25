@@ -9,12 +9,17 @@ export default defineConfig({
   reporter:'line',
   use:{
     baseURL:'http://127.0.0.1:4173',
-    trace:'retain-on-failure'
+    trace:'retain-on-failure',
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?{launchOptions:{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}}:{})
   },
   projects:[
     {
       name:'mobile-chromium',
       use:{...devices['Pixel 7']}
+    },
+    {
+      name:'desktop-chromium',
+      use:{viewport:{width:1280,height:800}}
     }
   ],
   webServer:{

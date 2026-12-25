@@ -2,9 +2,11 @@ import {LEVEL_ONE,getCloudType} from './src/taxonomy.js';
 import {addDetection,addPhoto,addSession,levelProgress,locationCollections,makeDetection,makePhoto,makeSession,pendingProposals,updateDetection,updatePhoto} from './src/domain.js';
 import {parseExifMetadata} from './src/exif.js';
 import {canonicalizeLibraryMedia,createDefaultStorageProvider,downloadBlob} from './src/storage.js';
+import {DEFAULT_VISION_ENDPOINT,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
 
 const storage=createDefaultStorageProvider();
 const storageMode=storage.mode==='lifeos'?'lifeos':'browser';
+const visionConfig={endpoint:DEFAULT_VISION_ENDPOINT};
 const views={learn:document.querySelector('#learn-view'),quiz:document.querySelector('#quiz-view'),catch:document.querySelector('#catch-view'),atlas:document.querySelector('#atlas-view'),data:document.querySelector('#data-view')};
 let activeView='learn';
 let library=null;
@@ -208,7 +210,7 @@ function existingDetectionsPayload(photoId){
   if(!photoId||!library)return[];
   return library.detections
     .filter(d=>d.photoId===photoId&&d.status!=='rejected')
-    .map(d=>({id:d.id,cloudTypeId:d.cloudTypeId,name:getCloudType(d.cloudTypeId)?.name||d.cloudTypeId,status:d.status,confidence:d.confidence,notes:d.notes||'',region:d.region}));
+    .map(d=>({id:d.id,cloudTypeId:d.cloudTypeId,name:d.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(d.cloudTypeId)?.name||d.cloudTypeId),status:d.status,confidence:d.confidence,notes:d.notes||'',region:d.region}));
 }
 
 function syncPreviewDetections(){
@@ -222,11 +224,13 @@ function syncPreviewDetections(){
 function renderCatch(){
   const existingJson=escapeHtml(JSON.stringify(existingDetectionsPayload(pendingImage?.photoId)));
   const editingDet=editingDetectionId?library.detections.find(d=>d.id===editingDetectionId):null;
-  const editNotice=editingDet?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId)} (${escapeHtml(editingDet.status)}). Drag a new box on the photo or adjust fields, then save. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'';
+  const editNotice=editingDet?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(editingDet.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId))} (${escapeHtml(editingDet.status)}). Drag a new box on the photo or adjust fields, then save. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'';
   const exifNote=pendingImage?.exifSummary?`<p class="muted exif-hint">${escapeHtml(pendingImage.exifSummary)}</p>`:'';
-  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo with your camera or choose an existing photo, drag over one cloud region, classify it, and save it. Tap an existing overlay box on the photo to refine its region.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label></div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(editingDet):''}</div></div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
+  const suggestBtn=pendingImage?`<button id="suggest-catches" type="button" ${pendingImage.visionBusy?'disabled':''}>${pendingImage.visionBusy?'Suggesting…':'Suggest catches'}</button>`:'';
+  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo with your camera or choose an existing photo, drag over one cloud region, classify it, and save it. Or tap <strong>Suggest catches</strong> for optional proposed crops. Tap an existing overlay box on the photo to refine its region.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label>${suggestBtn}</div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(editingDet):''}</div></div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
   views.catch.querySelector('#photo-camera')?.addEventListener('change',loadPhoto);
   views.catch.querySelector('#photo-file')?.addEventListener('change',loadPhoto);
+  views.catch.querySelector('#suggest-catches')?.addEventListener('click',suggestCatches);
   views.catch.querySelector('#save-detection')?.addEventListener('click',saveRealDetection);
   views.catch.querySelector('#cancel-edit-region')?.addEventListener('click',()=>{editingDetectionId=null;renderCatch()});
 }
@@ -251,8 +255,96 @@ async function loadPhoto(e){
   if(exif.observedAt)exifParts.push(`Captured ${exif.observedAt.slice(0,16).replace('T',' ')} UTC`);
   if(exif.gps)exifParts.push(`GPS ${exif.gps.lat}, ${exif.gps.lon}`);
   editingDetectionId=null;
-  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · ')};
+  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),orientation:exif.orientation||1,gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · '),visionBusy:false,lastPreparedVision:null};
   renderCatch();
+}
+
+async function suggestCatches(){
+  if(!pendingImage||pendingImage.visionBusy)return;
+  const feedback=views.catch.querySelector('#upload-feedback');
+  const btn=views.catch.querySelector('#suggest-catches');
+  const current=pendingImage;
+  const location=views.catch.querySelector('#photo-location')?.value||current.gpsHint||'San Sebastián';
+
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+    if(feedback)feedback.innerHTML='<div class="feedback"><strong>You are offline.</strong> Cloud suggestions need a connection. You can still drag a region and classify manually.</div>';
+    return;
+  }
+
+  current.visionBusy=true;
+  if(btn){btn.disabled=true;btn.textContent='Preparing photo…'}
+  if(feedback)feedback.innerHTML='<div class="feedback"><strong>Preparing resized copy…</strong> Removing EXIF and GPS metadata locally before requesting suggestions.</div>';
+
+  const previousLibrary=library;
+  const previousPhotoId=current.photoId;
+  try{
+    const prepared=current.lastPreparedVision||await prepareVisionImage(current.file||current.dataUrl,{orientation:current.orientation||1});
+    current.lastPreparedVision=prepared;
+    if(pendingImage!==current)return;
+    if(btn)btn.textContent='Suggesting…';
+    if(feedback)feedback.innerHTML=`<div class="feedback"><strong>Requesting suggestions…</strong> Sending ${escapeHtml(formatBytes(prepared.bytesSent))} EXIF-stripped copy (original stays local).</div>`;
+
+    const result=await requestCloudSuggestions(prepared,{endpoint:visionConfig.endpoint});
+    if(pendingImage!==current)return;
+
+    if(!result.suggestions.length){
+      if(feedback)feedback.innerHTML=`<div class="feedback"><strong>No clear clouds suggested.</strong> ${escapeHtml(result.skySummary||'You can still drag a region manually.')}</div>`;
+      return;
+    }
+
+    if(!current.photoId){
+      const photo=makePhoto({location,observedAt:current.observedAt||new Date().toISOString(),imageRef:current.dataUrl,originalName:current.file?.name||current.name||'cloud.jpg',width:current.width,height:current.height,source:'upload'});
+      library=addPhoto(library,photo);
+      current.photoId=photo.id;
+    }
+
+    let addedCount=0;
+    const names=[];
+    for(let i=0;i<result.suggestions.length;i++){
+      const s=result.suggestions[i];
+      const alreadyExists=library.detections.some(d=>d.photoId===current.photoId&&d.visionRequestId===result.requestId&&d.region?.x===s.region.x&&d.region?.y===s.region.y&&d.region?.width===s.region.width&&d.region?.height===s.region.height);
+      if(!alreadyExists){
+        const det=makeDetection({
+          photoId:current.photoId,
+          cloudTypeId:s.cloudTypeId,
+          confidence:s.confidence,
+          region:s.region,
+          status:'proposed',
+          source:'vision-pilot',
+          explanation:s.rationale,
+          alternatives:s.alternatives,
+          visionRequestId:result.requestId,
+        });
+        library=addDetection(library,det);
+        addedCount++;
+      }
+      names.push(s.cloudTypeId==='unknown'?'Unknown':(getCloudType(s.cloudTypeId)?.name||s.cloudTypeId));
+    }
+
+    if(addedCount>0)await storage.saveLibrary(library);
+    syncPreviewDetections();
+
+    const kbLabel=formatBytes(result.usage?.bytesSent||prepared.bytesSent||0);
+    const dedupeNote=addedCount===0?' (already added — retry deduplicated)':'';
+    if(feedback){
+      feedback.innerHTML=`<div class="feedback vision-feedback"><strong>${result.suggestions.length} proposed suggestion${result.suggestions.length===1?'':'s'}${dedupeNote}:</strong> ${escapeHtml(names.join(', '))}. Sent ${escapeHtml(kbLabel)} with EXIF/GPS stripped. Proposals do not advance progress until confirmed. <div class="toolbar"><button id="open-needs-review" class="primary" type="button">Review in Atlas</button></div></div>`;
+      feedback.querySelector('#open-needs-review')?.addEventListener('click',()=>showView('atlas'));
+    }
+  }catch(error){
+    library=previousLibrary;
+    current.photoId=previousPhotoId;
+    if(feedback){
+      feedback.innerHTML=`<div class="feedback error vision-feedback"><strong>Suggestions unavailable.</strong> ${escapeHtml(error instanceof Error?error.message:'Manual classification still works.')} <div class="toolbar"><button id="retry-suggest-catches" type="button">Retry suggestions</button></div></div>`;
+      feedback.querySelector('#retry-suggest-catches')?.addEventListener('click',suggestCatches);
+    }
+  }finally{
+    current.visionBusy=false;
+    const activeBtn=views.catch.querySelector('#suggest-catches');
+    if(activeBtn&&pendingImage===current){
+      activeBtn.disabled=false;
+      activeBtn.textContent='Suggest catches';
+    }
+  }
 }
 
 function regionBounds(region){return region.type==='polygon'?{x:Math.min(...region.points.map(p=>p[0])),y:Math.min(...region.points.map(p=>p[1])),width:Math.max(...region.points.map(p=>p[0]))-Math.min(...region.points.map(p=>p[0])),height:Math.max(...region.points.map(p=>p[1]))-Math.min(...region.points.map(p=>p[1]))}:region}
@@ -318,19 +410,23 @@ function renderReviewQueue(){
     const photo=photos.get(d.photoId);
     const confPct=d.confidence==null?'':Math.round(d.confidence*100);
     const alts=Array.isArray(d.alternatives)?d.alternatives:[];
-    return `<article class="review-card" data-review-id="${escapeHtml(d.id)}">
+    const isUnknown=d.cloudTypeId==='unknown';
+    const unknownBadge=isUnknown?'<p class="unknown-badge">Unknown genus (needs classification)</p>':'';
+    const placeholderOpt=isUnknown?'<option value="" selected>Choose cloud genus…</option>':'';
+    return `<article class="review-card ${isUnknown?'is-unknown':''}" data-review-id="${escapeHtml(d.id)}">
       <div class="review-thumb" data-detection-id="${escapeHtml(d.id)}" role="button" tabindex="0">${detectionCrop(d)}</div>
       <div class="review-body">
         <p class="cloud-code">${escapeHtml(photo?.location||'Unknown')} · ${escapeHtml((photo?.observedAt||'').slice(0,10))} · ${escapeHtml(d.source||'ai')}</p>
+        ${unknownBadge}
         ${d.explanation?`<p class="review-explanation">${escapeHtml(d.explanation)}</p>`:''}
         ${alts.length?`<div class="review-alts"><span>Also check:</span> ${alts.map(a=>`<button type="button" class="pill-btn" data-alt-genus="${escapeHtml(a)}">${escapeHtml(getCloudType(a)?.name||a)}</button>`).join('')}</div>`:''}
         <div class="review-fields">
-          <label>Genus <select class="review-type">${LEVEL_ONE.map(c=>`<option value="${c.id}" ${c.id===d.cloudTypeId?'selected':''}>${c.name}</option>`).join('')}</select></label>
+          <label>Genus <select class="review-type">${placeholderOpt}${LEVEL_ONE.map(c=>`<option value="${c.id}" ${c.id===d.cloudTypeId?'selected':''}>${c.name}</option>`).join('')}</select></label>
           <label>Confidence % <input class="review-conf" type="number" min="0" max="100" value="${confPct}"></label>
           <label>Notes <input class="review-notes" type="text" value="${escapeHtml(d.notes||'')}" placeholder="Optional field notes"></label>
         </div>
         <div class="toolbar review-actions">
-          <button type="button" class="primary" data-review-action="confirm">Confirm</button>
+          <button type="button" class="primary" data-review-action="confirm" ${isUnknown?'disabled':''}>Confirm</button>
           <button type="button" data-review-action="redraw">Redraw</button>
           <button type="button" data-review-action="reject">Reject</button>
         </div>
@@ -351,7 +447,7 @@ function filteredJournalPhotos(){
   });
 }
 
-function renderDetectionThumb(d){const type=getCloudType(d.cloudTypeId);return`<figure class="detection-thumb ${d.status==='proposed'?'proposed':''}" data-detection-id="${escapeHtml(d.id)}" role="button" tabindex="0" aria-label="Inspect ${escapeHtml(type?.name||d.cloudTypeId)} detection">${detectionCrop(d)}<figcaption><strong>${escapeHtml(type?.name||d.cloudTypeId)}</strong>${d.confidence==null?'':` · ${Math.round(d.confidence*100)}%`}${d.status==='proposed'?' · proposed':''}</figcaption></figure>`}
+function renderDetectionThumb(d){const type=getCloudType(d.cloudTypeId);const label=d.cloudTypeId==='unknown'?'Unknown genus (needs classification)':(type?.name||d.cloudTypeId);return`<figure class="detection-thumb ${d.status==='proposed'?'proposed':''}" data-detection-id="${escapeHtml(d.id)}" role="button" tabindex="0" aria-label="Inspect ${escapeHtml(label)} detection">${detectionCrop(d)}<figcaption><strong>${escapeHtml(label)}</strong>${d.confidence==null?'':` · ${Math.round(d.confidence*100)}%`}${d.status==='proposed'?' · proposed':''}</figcaption></figure>`}
 function renderPhotoJournal(){
   const photos=filteredJournalPhotos();
   if(!library.photos.length)return'<p>No photos stored yet.</p>';
@@ -373,12 +469,17 @@ function wireReviewQueueHandlers(){
   views.atlas.querySelectorAll('.review-card').forEach(card=>{
     const id=card.dataset.reviewId;
     const select=card.querySelector('.review-type');
-    card.querySelectorAll('[data-alt-genus]').forEach(btn=>btn.addEventListener('click',()=>{if(select)select.value=btn.dataset.altGenus}));
-    card.querySelector('[data-review-action="confirm"]')?.addEventListener('click',async()=>{
+    const confirmBtn=card.querySelector('[data-review-action="confirm"]');
+    const syncConfirmDisabled=()=>{if(confirmBtn)confirmBtn.disabled=!select?.value};
+    select?.addEventListener('change',syncConfirmDisabled);
+    syncConfirmDisabled();
+    card.querySelectorAll('[data-alt-genus]').forEach(btn=>btn.addEventListener('click',()=>{if(select){select.value=btn.dataset.altGenus;syncConfirmDisabled()}}));
+    confirmBtn?.addEventListener('click',async()=>{
+      if(!select?.value)return;
       const confVal=card.querySelector('.review-conf')?.value;
       const confidence=confVal===''||confVal==null?undefined:Number(confVal)/100;
       const notes=card.querySelector('.review-notes')?.value??'';
-      library=updateDetection(library,id,{cloudTypeId:select?.value,notes,status:'confirmed',...(confidence!==undefined?{confidence}:{})});
+      library=updateDetection(library,id,{cloudTypeId:select.value,notes,status:'confirmed',...(confidence!==undefined?{confidence}:{})});
       await storage.saveLibrary(library);
       renderAtlas();
     });
@@ -469,6 +570,7 @@ window.cloudCatcher={
   getCloudTypes:()=>structuredClone(LEVEL_ONE),
   getProgress:(location=null)=>levelProgress(library,1,location),
   getStorageMode:()=>storageMode,
+  configureVision:({endpoint}={})=>{if(typeof endpoint==='string'&&endpoint.trim())visionConfig.endpoint=endpoint.trim();return{...visionConfig}},
   openInCatchForEdit,
   importCloudPhotos,
   addPhoto:async data=>{const p=makePhoto(data);library=addPhoto(library,p);await storage.saveLibrary(library);if(activeView==='atlas')renderAtlas();return structuredClone(p)},
