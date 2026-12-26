@@ -1,8 +1,14 @@
 import http from 'node:http';
+import os from 'node:os';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createVisionHandler } from '../server/vision-adapter.mjs';
+import {
+  LEGACY_VISION_ENDPOINT,
+  LIFEOS_VISION_ENDPOINT,
+  createLifeOsVisionHandler,
+  handleLegacyVisionRoute,
+} from '../server/vision-adapter.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -24,7 +30,7 @@ const MIME = {
 function createMockOpenAIFetch() {
   return async () => new Response(JSON.stringify({
     output_text: JSON.stringify({
-      skySummary: 'Mock vision pilot: detached puffy cumulus above a pale horizon.',
+      skySummary: 'Mock LifeOS fallback: detached puffy cumulus above a pale horizon.',
       hasClouds: true,
       suggestions: [
         {
@@ -40,19 +46,63 @@ function createMockOpenAIFetch() {
   }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
+function getArgValue(args, prefix) {
+  const match = args.find(a => a.startsWith(prefix));
+  return match ? match.slice(prefix.length) : '';
+}
+
 const args = process.argv.slice(2);
 const useMock = args.includes('--mock');
-const portArg = args.find(a => a.startsWith('--port='));
-const port = Number(portArg ? portArg.split('=')[1] : process.env.PORT || 4174);
+const mockOwnerSession = args.includes('--mock-owner-session');
+const port = Number(getArgValue(args, '--port=') || process.env.PORT || 4174);
+const ownerLogin = getArgValue(args, '--owner=') || process.env.LIFEOS_OWNER_LOGIN || 'owner@lifeos.local';
+const budgetFilePath = getArgValue(args, '--budget-file=')
+  || process.env.VISION_BUDGET_FILE
+  || path.join(os.tmpdir(), 'cloud-catcher-vision-budget.json');
+const maxDailySpendUsd = getArgValue(args, '--max-daily-usd=')
+  ? Number(getArgValue(args, '--max-daily-usd='))
+  : undefined;
+const maxRequestsPerHour = getArgValue(args, '--max-hourly=')
+  ? Number(getArgValue(args, '--max-hourly='))
+  : undefined;
 
-const visionHandler = createVisionHandler(
-  useMock ? { apiKey: 'mock-local-twin-key', fetchImpl: createMockOpenAIFetch() } : {},
-);
+const handlerOptions = {
+  budgetFilePath,
+  ...(maxDailySpendUsd !== undefined ? { maxDailySpendUsd } : {}),
+  ...(maxRequestsPerHour !== undefined ? { maxRequestsPerHour } : {}),
+};
+
+if (useMock) {
+  handlerOptions.apiKey = 'mock-local-twin-key';
+  handlerOptions.fetchImpl = createMockOpenAIFetch();
+  handlerOptions.verifyOwner = async (req) => {
+    const login = String(req.headers.get('tailscale-user-login') || '').trim().toLowerCase();
+    if (login) {
+      if (login === ownerLogin.toLowerCase()) {
+        return { ok: true, ownerId: login, authMode: 'lifeos_tailnet' };
+      }
+      return { ok: false, status: 403, code: 'owner_only', message: 'Only the LifeOS owner can use Ask LifeOS suggestions.' };
+    }
+    if (mockOwnerSession) {
+      return { ok: true, ownerId: ownerLogin.toLowerCase(), authMode: 'lifeos_session' };
+    }
+    return { ok: false, status: 401, code: 'owner_auth_required', message: 'Sign in to LifeOS as the owner to ask for cloud suggestions.' };
+  };
+}
+
+const visionHandler = createLifeOsVisionHandler(handlerOptions);
 
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-    if (url.pathname === '/.netlify/functions/suggest-clouds') {
+    if (url.pathname === LEGACY_VISION_ENDPOINT) {
+      const legacyRes = handleLegacyVisionRoute();
+      res.writeHead(legacyRes.status, Object.fromEntries(legacyRes.headers.entries()));
+      res.end(Buffer.from(await legacyRes.arrayBuffer()));
+      return;
+    }
+
+    if (url.pathname === LIFEOS_VISION_ENDPOINT) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -91,5 +141,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`Cloud Catcher vision server listening at http://127.0.0.1:${port} (mock=${useMock})`);
+  console.log(`Cloud Catcher LifeOS vision server listening at http://127.0.0.1:${port} (mock=${useMock}, mockOwnerSession=${mockOwnerSession}, budgetFile=${budgetFilePath})`);
 });

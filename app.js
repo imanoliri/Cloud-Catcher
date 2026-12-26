@@ -3,7 +3,7 @@ import {addDetection,addPhoto,addSession,levelProgress,locationCollections,makeD
 import {parseExifMetadata} from './src/exif.js';
 import {canonicalizeLibraryMedia,createDefaultStorageProvider,downloadBlob} from './src/storage.js';
 import {DRIVE_SCOPE,DriveSyncController,requestGoogleDriveToken} from './src/drive-sync.js';
-import {DEFAULT_VISION_ENDPOINT,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
+import {DEFAULT_VISION_ENDPOINT,fetchLifeOsVisionStatus,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
 import {buildAiSummary,buildAiSummaryBlob,validateProposalImportPayload} from './src/ai-handoff.js';
 
 const storage=createDefaultStorageProvider();
@@ -15,6 +15,8 @@ let activeView='learn';
 let library=null;
 let pendingImage=null;
 let editingDetectionId=null;
+let editingDraftProposalId=null;
+let draftProposalSeq=1;
 let atlasFilters={status:'all',genus:'',location:''};
 let imageQuizCurrent=null;
 let imageQuizExampleIndex=0;
@@ -227,32 +229,256 @@ function renderActive(){
 }
 
 function existingDetectionsPayload(photoId){
-  if(!photoId||!library)return[];
-  return library.detections
-    .filter(d=>d.photoId===photoId&&d.status!=='rejected')
-    .map(d=>({id:d.id,cloudTypeId:d.cloudTypeId,name:d.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(d.cloudTypeId)?.name||d.cloudTypeId),status:d.status,confidence:d.confidence,notes:d.notes||'',region:d.region}));
+  const saved=(photoId&&library)
+    ?library.detections
+      .filter(d=>d.photoId===photoId&&d.status!=='rejected')
+      .map(d=>({id:d.id,cloudTypeId:d.cloudTypeId,name:d.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(d.cloudTypeId)?.name||d.cloudTypeId),status:d.status,confidence:d.confidence,notes:d.notes||'',region:d.region}))
+    :[];
+  const drafts=(pendingImage?.draftProposals||[])
+    .map(d=>({id:d.id,cloudTypeId:d.cloudTypeId,name:d.cloudTypeId==='unknown'?'Unknown (draft)':`${getCloudType(d.cloudTypeId)?.name||d.cloudTypeId} (draft)`,status:'proposed',confidence:d.confidence,notes:d.notes||'',region:d.region}));
+  return [...saved,...drafts];
 }
 
 function syncPreviewDetections(){
   const img=views.catch.querySelector('#photo-preview img.photo-preview');
   if(!img)return;
   img.dataset.existingDetections=JSON.stringify(existingDetectionsPayload(pendingImage?.photoId));
-  img.dataset.editingId=editingDetectionId||'';
-  window.dispatchEvent(new CustomEvent('cloud-catcher-regions-updated',{detail:{editingId:editingDetectionId||''}}));
+  img.dataset.editingId=editingDetectionId||editingDraftProposalId||'';
+  window.dispatchEvent(new CustomEvent('cloud-catcher-regions-updated',{detail:{editingId:editingDetectionId||editingDraftProposalId||''}}));
+}
+
+function renderLifeOsPanel(){
+  const panel=pendingImage?.lifeosPanel;
+  if(!panel)return '';
+  if(panel.status==='loading'){
+    return `<section id="lifeos-vision-panel" class="lifeos-panel" aria-live="polite"><div class="lifeos-head"><div><p class="eyebrow">Owner-only fallback</p><h3>Ask LifeOS</h3></div><span class="lifeos-badge">Checking session…</span></div><p class="muted">Verifying your LifeOS owner session and persistent spending budget. Zero billable calls have been made.</p></section>`;
+  }
+  if(panel.status==='error'){
+    const err=panel.error||{};
+    const badgeText=err.status===401?'Owner sign-in required':err.status===403?'Owner only':err.status===410?'Legacy route retired':err.status===404?'LifeOS unavailable':'Unavailable';
+    return `<section id="lifeos-vision-panel" class="lifeos-panel is-error" aria-live="polite"><div class="lifeos-head"><div><p class="eyebrow">Owner-only fallback</p><h3>Ask LifeOS</h3></div><span class="lifeos-badge is-blocked">${escapeHtml(badgeText)}</span></div><p>${escapeHtml(err.message||'Ask LifeOS is unavailable right now.')}</p><p class="muted">Zero billable calls were made. Open Cloud Catcher from your LifeOS session (<code>/cloud-catcher/</code>) to reuse your existing login without signing in again. Manual Catch and Atlas remain public and free.</p><div class="toolbar"><button id="cancel-ask-lifeos" type="button">Close</button></div></section>`;
+  }
+  const data=panel.data||{};
+  const provider=data.provider||{};
+  const budget=data.budget||{};
+  const configured=Boolean(data.configured&&data.billingEnabled!==false);
+  const budgetOk=Boolean(budget.available);
+  const spentUsd=Number(budget.spentTodayUsd||0).toFixed(4);
+  const maxUsd=Number(budget.maxDailySpendUsd||0).toFixed(2);
+  const reqCount=Number(budget.requestsLastHour||0);
+  const maxReq=Number(budget.maxRequestsPerHour||0);
+  const canSubmit=configured&&budgetOk&&!pendingImage?.visionBusy;
+  const authLabel=data.authMode==='lifeos_tailnet'?'Owner verified (tailnet)':'Owner verified (session)';
+  let statusNotice='';
+  if(!configured){
+    statusNotice='<p class="lifeos-warning"><strong>Paid suggestions are not enabled on this server.</strong> No API credential or billing is active. Zero billable calls can be made; manual Catch stays available.</p>';
+  }else if(!budgetOk){
+    statusNotice=`<p class="lifeos-warning"><strong>Spending budget check unavailable.</strong> ${escapeHtml(budget.reason||'Failing closed to prevent unbudgeted calls.')} Zero billable calls will be made.</p>`;
+  }
+  const submitBtn=configured&&budgetOk
+    ?`<button id="confirm-ask-lifeos" class="primary" type="button" ${canSubmit?'':'disabled'}>${pendingImage?.visionBusy?'Asking LifeOS…':'Confirm & ask LifeOS'}</button>`
+    :'';
+  return `<section id="lifeos-vision-panel" class="lifeos-panel" aria-live="polite">
+    <div class="lifeos-head">
+      <div><p class="eyebrow">Owner-only fallback</p><h3>Ask LifeOS</h3></div>
+      <span class="lifeos-badge is-owner">${escapeHtml(authLabel)}</span>
+    </div>
+    <p class="lifeos-warning"><strong>Separate billing notice:</strong> ${escapeHtml(provider.billingNotice||'Paid suggestions use a separately billed external vision API account.')}</p>
+    <div class="lifeos-disclosure">
+      <span>Provider: <b>${escapeHtml(provider.name||'OpenAI Responses API')}</b></span>
+      <span>Model: <b>${escapeHtml(provider.model||'gpt-4.1-mini')}</b></span>
+      <span>Daily budget: <b>$${escapeHtml(spentUsd)} / $${escapeHtml(maxUsd)}</b></span>
+      <span>Hourly limit: <b>${escapeHtml(String(reqCount))} / ${escapeHtml(String(maxReq))}</b></span>
+    </div>
+    <p class="muted">Only a resized, orientation-correct copy with EXIF/GPS stripped is sent after you confirm. LifeOS returns editable proposals only — nothing is written to your Atlas or Google Drive until you confirm each catch.</p>
+    ${statusNotice}
+    <div class="toolbar">${submitBtn}<button id="cancel-ask-lifeos" type="button">Cancel</button></div>
+  </section>`;
+}
+
+function renderDraftProposals(){
+  const drafts=pendingImage?.draftProposals||[];
+  if(!drafts.length)return '';
+  const cards=drafts.map(d=>{
+    const isUnknown=d.cloudTypeId==='unknown';
+    const confPct=d.confidence==null?'':Math.round(d.confidence*100);
+    const alts=Array.isArray(d.alternatives)?d.alternatives:[];
+    const placeholderOpt=isUnknown?'<option value="" selected>Choose cloud genus…</option>':'';
+    const altHtml=alts.length
+      ?`<div class="review-alts"><span>Alternatives:</span> ${alts.map(a=>`<button type="button" class="pill-btn" data-draft-alt-genus="${escapeHtml(a)}">${escapeHtml(getCloudType(a)?.name||a)}</button>`).join('')}</div>`
+      :'';
+    const unknownBadge=isUnknown?'<p class="unknown-badge">Unknown genus (pick a genus before confirming)</p>':'';
+    const r=regionBounds(d.region);
+    const coordsLabel=`${Math.round(r.x*100)}%, ${Math.round(r.y*100)}% · ${Math.round(r.width*100)}%×${Math.round(r.height*100)}%`;
+    return `<article class="review-card draft-proposal-card ${isUnknown?'is-unknown':''}" data-draft-id="${escapeHtml(d.id)}">
+      <div class="review-body">
+        <p class="cloud-code">Editable proposal (not saved to Atlas or Drive) · ${escapeHtml(coordsLabel)}</p>
+        ${unknownBadge}
+        ${d.rationale?`<p class="review-explanation">${escapeHtml(d.rationale)}</p>`:''}
+        ${altHtml}
+        <div class="review-fields">
+          <label>Genus <select class="draft-type">${placeholderOpt}${LEVEL_ONE.map(c=>`<option value="${c.id}" ${d.cloudTypeId===c.id?'selected':''}>${c.name}</option>`).join('')}</select></label>
+          <label>Confidence (%) <input class="draft-conf" type="number" min="0" max="100" value="${confPct}"></label>
+          <label>Notes <input class="draft-notes" type="text" value="${escapeHtml(d.notes||'')}" placeholder="Optional field notes"></label>
+        </div>
+        <div class="toolbar review-actions">
+          <button type="button" class="primary" data-draft-action="confirm" ${isUnknown?'disabled':''}>Confirm to Atlas</button>
+          <button type="button" data-draft-action="redraw">Redraw region</button>
+          <button type="button" data-draft-action="dismiss">Dismiss</button>
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+  return `<section id="lifeos-proposals" class="review-queue draft-proposals" aria-labelledby="draft-proposals-title">
+    <h3 id="draft-proposals-title">Proposed catches (${drafts.length})</h3>
+    <p class="muted">Edit a proposal, redraw its box, or confirm it to save the single original photo once into your Atlas. Dismissing writes nothing.</p>
+    <div class="review-list">${cards}</div>
+  </section>`;
+}
+
+function wireLifeOsPanelHandlers(){
+  views.catch.querySelector('#confirm-ask-lifeos')?.addEventListener('click',confirmAskLifeOs);
+  views.catch.querySelector('#cancel-ask-lifeos')?.addEventListener('click',()=>{
+    if(!pendingImage)return;
+    pendingImage.lifeosPanel=null;
+    renderCatch();
+  });
+}
+
+function wireDraftProposalHandlers(){
+  views.catch.querySelectorAll('.draft-proposal-card').forEach(card=>{
+    const id=card.dataset.draftId;
+    const select=card.querySelector('.draft-type');
+    const confirmBtn=card.querySelector('[data-draft-action="confirm"]');
+    const syncConfirmDisabled=()=>{if(confirmBtn)confirmBtn.disabled=!select?.value};
+    select?.addEventListener('change',()=>{
+      const item=pendingImage?.draftProposals?.find(d=>d.id===id);
+      if(item)item.cloudTypeId=select.value||'unknown';
+      syncConfirmDisabled();
+    });
+    syncConfirmDisabled();
+    card.querySelectorAll('[data-draft-alt-genus]').forEach(btn=>btn.addEventListener('click',()=>{
+      if(!select)return;
+      select.value=btn.dataset.draftAltGenus;
+      const item=pendingImage?.draftProposals?.find(d=>d.id===id);
+      if(item)item.cloudTypeId=select.value;
+      syncConfirmDisabled();
+    }));
+    card.querySelector('.draft-conf')?.addEventListener('input',ev=>{
+      const item=pendingImage?.draftProposals?.find(d=>d.id===id);
+      const val=ev.target.value;
+      if(item&&val!=='')item.confidence=Math.max(0,Math.min(100,Number(val)))/100;
+    });
+    card.querySelector('.draft-notes')?.addEventListener('input',ev=>{
+      const item=pendingImage?.draftProposals?.find(d=>d.id===id);
+      if(item)item.notes=ev.target.value;
+    });
+    card.querySelector('[data-draft-action="redraw"]')?.addEventListener('click',()=>{
+      editingDetectionId=null;
+      editingDraftProposalId=id;
+      renderCatch();
+    });
+    card.querySelector('[data-draft-action="dismiss"]')?.addEventListener('click',()=>{
+      if(!pendingImage)return;
+      pendingImage.draftProposals=(pendingImage.draftProposals||[]).filter(d=>d.id!==id);
+      if(editingDraftProposalId===id)editingDraftProposalId=null;
+      const feedback=views.catch.querySelector('#upload-feedback');
+      if(feedback)feedback.innerHTML='<div class="feedback">Proposal dismissed. Nothing was written to your Atlas or Drive.</div>';
+      syncPreviewDetections();
+      refreshLifeOsCatchSections();
+    });
+    confirmBtn?.addEventListener('click',async()=>{
+      if(!pendingImage||!select?.value)return;
+      const draft=(pendingImage.draftProposals||[]).find(d=>d.id===id);
+      if(!draft)return;
+      const confVal=card.querySelector('.draft-conf')?.value;
+      const confidence=confVal===''||confVal==null?draft.confidence:Math.max(0,Math.min(100,Number(confVal)))/100;
+      const notes=card.querySelector('.draft-notes')?.value??draft.notes??'';
+      const location=views.catch.querySelector('#photo-location')?.value||pendingImage.gpsHint||'San Sebastián';
+      const previousLibrary=library;
+      const previousPhotoId=pendingImage.photoId;
+      confirmBtn.disabled=true;
+      confirmBtn.textContent='Saving…';
+      try{
+        if(!pendingImage.photoId){
+          const photo=makePhoto({location,observedAt:pendingImage.observedAt||new Date().toISOString(),imageRef:pendingImage.dataUrl,originalName:pendingImage.file?.name||pendingImage.name||'cloud.jpg',width:pendingImage.width,height:pendingImage.height,source:'upload'});
+          library=addPhoto(library,photo);
+          pendingImage.photoId=photo.id;
+        }else if(location.trim()){
+          library=updatePhoto(library,pendingImage.photoId,{location});
+        }
+        const det=makeDetection({
+          photoId:pendingImage.photoId,
+          cloudTypeId:select.value,
+          confidence,
+          region:draft.region,
+          notes,
+          status:'confirmed',
+          source:'lifeos-vision',
+          explanation:draft.rationale||'',
+          alternatives:draft.alternatives||[],
+          visionRequestId:draft.visionRequestId||'',
+        });
+        library=addDetection(library,det);
+        await storage.saveLibrary(library);
+        void maybeAutoSyncDrive();
+        pendingImage.draftProposals=(pendingImage.draftProposals||[]).filter(d=>d.id!==id);
+        if(editingDraftProposalId===id)editingDraftProposalId=null;
+        syncPreviewDetections();
+        refreshLifeOsCatchSections();
+        const feedback=views.catch.querySelector('#upload-feedback');
+        if(feedback){
+          feedback.innerHTML=`<div class="feedback"><strong>Confirmed!</strong> ${escapeHtml(getCloudType(select.value)?.name||select.value)} saved to your Atlas. <div class="toolbar"><button id="open-atlas-after-confirm" class="primary" type="button">Open Atlas</button></div></div>`;
+          feedback.querySelector('#open-atlas-after-confirm')?.addEventListener('click',()=>showView('atlas'));
+        }
+      }catch(error){
+        library=previousLibrary;
+        pendingImage.photoId=previousPhotoId;
+        confirmBtn.disabled=false;
+        confirmBtn.textContent='Confirm to Atlas';
+        const feedback=views.catch.querySelector('#upload-feedback');
+        if(feedback)feedback.innerHTML=`<div class="feedback error"><strong>Could not save.</strong> ${escapeHtml(error instanceof Error?error.message:'Please try again.')}</div>`;
+      }
+    });
+  });
+}
+
+function refreshLifeOsCatchSections(){
+  const panelHost=views.catch.querySelector('#lifeos-panel-host');
+  if(panelHost){
+    panelHost.innerHTML=renderLifeOsPanel();
+    wireLifeOsPanelHandlers();
+  }
+  const proposalsHost=views.catch.querySelector('#lifeos-proposals-host');
+  if(proposalsHost){
+    proposalsHost.innerHTML=renderDraftProposals();
+    wireDraftProposalHandlers();
+  }
+  const askBtn=views.catch.querySelector('#ask-lifeos');
+  if(askBtn&&pendingImage){
+    askBtn.disabled=Boolean(pendingImage.visionBusy);
+    askBtn.textContent=pendingImage.visionBusy?'Asking LifeOS…':'Ask LifeOS';
+  }
 }
 
 function renderCatch(){
   const existingJson=escapeHtml(JSON.stringify(existingDetectionsPayload(pendingImage?.photoId)));
   const editingDet=editingDetectionId?library.detections.find(d=>d.id===editingDetectionId):null;
-  const editNotice=editingDet?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(editingDet.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId))} (${escapeHtml(editingDet.status)}). Drag a new box on the photo or adjust fields, then save. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'';
+  const editingDraft=editingDraftProposalId?(pendingImage?.draftProposals||[]).find(d=>d.id===editingDraftProposalId):null;
+  const activeEdit=editingDet||editingDraft;
+  const editNotice=editingDet
+    ?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(editingDet.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId))} (${escapeHtml(editingDet.status)}). Drag a new box on the photo or adjust fields, then save. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`
+    :(editingDraft?`<div class="feedback"><strong>Editing proposed region:</strong> ${escapeHtml(editingDraft.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDraft.cloudTypeId)?.name||editingDraft.cloudTypeId))} (draft). Drag a new box on the photo or adjust fields, then save to confirm to your Atlas. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'');
   const exifNote=pendingImage?.exifSummary?`<p class="muted exif-hint">${escapeHtml(pendingImage.exifSummary)}</p>`:'';
-  const suggestBtn=pendingImage?`<button id="suggest-catches" type="button" ${pendingImage.visionBusy?'disabled':''}>${pendingImage.visionBusy?'Suggesting…':'Suggest catches'}</button>`:'';
-  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo with your camera or choose an existing photo, drag over one cloud region, classify it, and save it. Or tap <strong>Suggest catches</strong> for optional proposed crops. Tap an existing overlay box on the photo to refine its region.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label>${suggestBtn}</div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(editingDet):''}</div></div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
+  const askBtn=pendingImage?`<button id="ask-lifeos" type="button" ${pendingImage.visionBusy?'disabled':''}>${pendingImage.visionBusy?'Asking LifeOS…':'Ask LifeOS'}</button>`:'';
+  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo with your camera or choose an existing photo, drag over one cloud region, classify it, and save it manually — free and local. LifeOS owners can also tap <strong>Ask LifeOS</strong> for explicit, separately billed proposals. Tap an existing overlay box on the photo to refine its region.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label>${askBtn}</div><div id="lifeos-panel-host">${renderLifeOsPanel()}</div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||editingDraftProposalId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(activeEdit):''}</div></div><div id="lifeos-proposals-host">${renderDraftProposals()}</div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
   views.catch.querySelector('#photo-camera')?.addEventListener('change',loadPhoto);
   views.catch.querySelector('#photo-file')?.addEventListener('change',loadPhoto);
-  views.catch.querySelector('#suggest-catches')?.addEventListener('click',suggestCatches);
+  views.catch.querySelector('#ask-lifeos')?.addEventListener('click',openAskLifeOs);
   views.catch.querySelector('#save-detection')?.addEventListener('click',saveRealDetection);
-  views.catch.querySelector('#cancel-edit-region')?.addEventListener('click',()=>{editingDetectionId=null;renderCatch()});
+  views.catch.querySelector('#cancel-edit-region')?.addEventListener('click',()=>{editingDetectionId=null;editingDraftProposalId=null;renderCatch()});
+  wireLifeOsPanelHandlers();
+  wireDraftProposalHandlers();
 }
 
 function detectionForm(editingDet=null){
@@ -275,36 +501,56 @@ async function loadPhoto(e){
   if(exif.observedAt)exifParts.push(`Captured ${exif.observedAt.slice(0,16).replace('T',' ')} UTC`);
   if(exif.gps)exifParts.push(`GPS ${exif.gps.lat}, ${exif.gps.lon}`);
   editingDetectionId=null;
-  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),orientation:exif.orientation||1,gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · '),visionBusy:false,lastPreparedVision:null};
+  editingDraftProposalId=null;
+  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),orientation:exif.orientation||1,gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · '),visionBusy:false,lastPreparedVision:null,lifeosPanel:null,draftProposals:[]};
   renderCatch();
 }
 
-async function suggestCatches(){
+async function openAskLifeOs(){
+  if(!pendingImage||pendingImage.visionBusy)return;
+  const current=pendingImage;
+  current.lifeosPanel={status:'loading'};
+  refreshLifeOsCatchSections();
+  try{
+    const data=await fetchLifeOsVisionStatus({endpoint:visionConfig.endpoint});
+    if(pendingImage!==current)return;
+    current.lifeosPanel={status:'ready',data};
+    refreshLifeOsCatchSections();
+  }catch(error){
+    if(pendingImage!==current)return;
+    current.lifeosPanel={
+      status:'error',
+      error:{
+        code:error?.code||'unavailable',
+        status:error?.status||0,
+        message:error instanceof Error?error.message:'Ask LifeOS is unavailable right now.',
+      },
+    };
+    refreshLifeOsCatchSections();
+  }
+}
+
+async function confirmAskLifeOs(){
   if(!pendingImage||pendingImage.visionBusy)return;
   const feedback=views.catch.querySelector('#upload-feedback');
-  const btn=views.catch.querySelector('#suggest-catches');
   const current=pendingImage;
-  const location=views.catch.querySelector('#photo-location')?.value||current.gpsHint||'San Sebastián';
 
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
-    if(feedback)feedback.innerHTML='<div class="feedback"><strong>You are offline.</strong> Cloud suggestions need a connection. You can still drag a region and classify manually.</div>';
+    if(feedback)feedback.innerHTML='<div class="feedback"><strong>You are offline.</strong> Ask LifeOS needs a connection. You can still drag a region and classify manually.</div>';
     return;
   }
 
   current.visionBusy=true;
-  if(btn){btn.disabled=true;btn.textContent='Preparing photo…'}
-  if(feedback)feedback.innerHTML='<div class="feedback"><strong>Preparing resized copy…</strong> Removing EXIF and GPS metadata locally before requesting suggestions.</div>';
+  refreshLifeOsCatchSections();
+  if(feedback)feedback.innerHTML='<div class="feedback"><strong>Preparing resized copy…</strong> Removing EXIF and GPS metadata locally before sending to LifeOS.</div>';
 
-  const previousLibrary=library;
-  const previousPhotoId=current.photoId;
   try{
     const prepared=current.lastPreparedVision||await prepareVisionImage(current.file||current.dataUrl,{orientation:current.orientation||1});
     current.lastPreparedVision=prepared;
     if(pendingImage!==current)return;
-    if(btn)btn.textContent='Suggesting…';
-    if(feedback)feedback.innerHTML=`<div class="feedback"><strong>Requesting suggestions…</strong> Sending ${escapeHtml(formatBytes(prepared.bytesSent))} EXIF-stripped copy (original stays local).</div>`;
+    if(feedback)feedback.innerHTML=`<div class="feedback"><strong>Asking LifeOS…</strong> Sending ${escapeHtml(formatBytes(prepared.bytesSent))} EXIF-stripped copy (original stays local; nothing saved to Atlas or Drive yet).</div>`;
 
-    const result=await requestCloudSuggestions(prepared,{endpoint:visionConfig.endpoint});
+    const result=await requestCloudSuggestions(prepared,{endpoint:visionConfig.endpoint,optInConfirmed:true});
     if(pendingImage!==current)return;
 
     if(!result.suggestions.length){
@@ -312,57 +558,45 @@ async function suggestCatches(){
       return;
     }
 
-    if(!current.photoId){
-      const photo=makePhoto({location,observedAt:current.observedAt||new Date().toISOString(),imageRef:current.dataUrl,originalName:current.file?.name||current.name||'cloud.jpg',width:current.width,height:current.height,source:'upload'});
-      library=addPhoto(library,photo);
-      current.photoId=photo.id;
-    }
-
+    current.draftProposals=current.draftProposals||[];
     let addedCount=0;
     const names=[];
     for(let i=0;i<result.suggestions.length;i++){
       const s=result.suggestions[i];
-      const alreadyExists=library.detections.some(d=>d.photoId===current.photoId&&d.visionRequestId===result.requestId&&d.region?.x===s.region.x&&d.region?.y===s.region.y&&d.region?.width===s.region.width&&d.region?.height===s.region.height);
+      const alreadyExists=current.draftProposals.some(d=>d.visionRequestId===result.requestId&&d.region?.x===s.region.x&&d.region?.y===s.region.y&&d.region?.width===s.region.width&&d.region?.height===s.region.height);
       if(!alreadyExists){
-        const det=makeDetection({
-          photoId:current.photoId,
+        current.draftProposals.push({
+          id:`draft-${draftProposalSeq++}`,
           cloudTypeId:s.cloudTypeId,
           confidence:s.confidence,
           region:s.region,
-          status:'proposed',
-          source:'vision-pilot',
-          explanation:s.rationale,
-          alternatives:s.alternatives,
+          alternatives:s.alternatives||[],
+          rationale:s.rationale||'',
+          notes:'',
           visionRequestId:result.requestId,
         });
-        library=addDetection(library,det);
         addedCount++;
       }
       names.push(s.cloudTypeId==='unknown'?'Unknown':(getCloudType(s.cloudTypeId)?.name||s.cloudTypeId));
     }
 
-    if(addedCount>0){await storage.saveLibrary(library);void maybeAutoSyncDrive()}
     syncPreviewDetections();
-
     const kbLabel=formatBytes(result.usage?.bytesSent||prepared.bytesSent||0);
-    const dedupeNote=addedCount===0?' (already added — retry deduplicated)':'';
+    const dedupeNote=addedCount===0?' (already shown — retry deduplicated)':'';
     if(feedback){
-      feedback.innerHTML=`<div class="feedback vision-feedback"><strong>${result.suggestions.length} proposed suggestion${result.suggestions.length===1?'':'s'}${dedupeNote}:</strong> ${escapeHtml(names.join(', '))}. Sent ${escapeHtml(kbLabel)} with EXIF/GPS stripped. Proposals do not advance progress until confirmed. <div class="toolbar"><button id="open-needs-review" class="primary" type="button">Review in Atlas</button></div></div>`;
-      feedback.querySelector('#open-needs-review')?.addEventListener('click',()=>showView('atlas'));
+      feedback.innerHTML=`<div class="feedback vision-feedback"><strong>${result.suggestions.length} editable proposal${result.suggestions.length===1?'':'s'}${dedupeNote}:</strong> ${escapeHtml(names.join(', '))}. Sent ${escapeHtml(kbLabel)} with EXIF/GPS stripped. Nothing has been written to your Atlas or Drive yet.</div>`;
     }
   }catch(error){
-    library=previousLibrary;
-    current.photoId=previousPhotoId;
     if(feedback){
-      feedback.innerHTML=`<div class="feedback error vision-feedback"><strong>Suggestions unavailable.</strong> ${escapeHtml(error instanceof Error?error.message:'Manual classification still works.')} <div class="toolbar"><button id="retry-suggest-catches" type="button">Retry suggestions</button></div></div>`;
-      feedback.querySelector('#retry-suggest-catches')?.addEventListener('click',suggestCatches);
+      const canRetry=error?.status!==401&&error?.status!==403&&error?.status!==410;
+      const retryHtml=canRetry?'<div class="toolbar"><button id="retry-ask-lifeos" type="button">Retry Ask LifeOS</button></div>':'';
+      feedback.innerHTML=`<div class="feedback error vision-feedback"><strong>Suggestions unavailable.</strong> ${escapeHtml(error instanceof Error?error.message:'Manual classification still works.')}${retryHtml}</div>`;
+      feedback.querySelector('#retry-ask-lifeos')?.addEventListener('click',confirmAskLifeOs);
     }
   }finally{
     current.visionBusy=false;
-    const activeBtn=views.catch.querySelector('#suggest-catches');
-    if(activeBtn&&pendingImage===current){
-      activeBtn.disabled=false;
-      activeBtn.textContent='Suggest catches';
+    if(pendingImage===current){
+      refreshLifeOsCatchSections();
     }
   }
 }
@@ -388,7 +622,7 @@ async function saveRealDetection(){
   const confidence=Number(views.catch.querySelector('#det-confidence').value)/100;
   save.disabled=true;save.textContent='Saving cloud…';
   feedback.innerHTML='<div class="feedback"><strong>Saving cloud…</strong> Keeping the photo in your private atlas.</div>';
-  const previousLibrary=library,previousPhotoId=pendingImage.photoId,wasEditingId=editingDetectionId;
+  const previousLibrary=library,previousPhotoId=pendingImage.photoId,wasEditingId=editingDetectionId,wasEditingDraftId=editingDraftProposalId;
   try{
     if(!pendingImage?.photoId){
       const photo=makePhoto({location,observedAt:pendingImage.observedAt||new Date().toISOString(),imageRef:pendingImage.dataUrl,originalName:pendingImage.file?.name||pendingImage.name||'cloud.jpg',width:pendingImage.width,height:pendingImage.height,source:'upload'});
@@ -400,6 +634,13 @@ async function saveRealDetection(){
       library=updateDetection(library,wasEditingId,{cloudTypeId,confidence,region,notes,status:'confirmed'});
       editingDetectionId=null;
       feedback.innerHTML=`<div class="feedback"><strong>Updated!</strong> ${getCloudType(cloudTypeId).name} region updated and confirmed.</div>`;
+    }else if(wasEditingDraftId){
+      const draft=(pendingImage.draftProposals||[]).find(d=>d.id===wasEditingDraftId);
+      const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:'lifeos-vision',explanation:draft?.rationale||'',alternatives:draft?.alternatives||[],visionRequestId:draft?.visionRequestId||''});
+      library=addDetection(library,detection);
+      pendingImage.draftProposals=(pendingImage.draftProposals||[]).filter(d=>d.id!==wasEditingDraftId);
+      editingDraftProposalId=null;
+      feedback.innerHTML=`<div class="feedback"><strong>Confirmed!</strong> ${getCloudType(detection.cloudTypeId).name} region saved to your Atlas.</div>`;
     }else{
       const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:'manual-upload'});
       library=addDetection(library,detection);
@@ -407,10 +648,11 @@ async function saveRealDetection(){
     }
     window.dispatchEvent(new CustomEvent('cloud-catcher-saved'));
     syncPreviewDetections();
+    refreshLifeOsCatchSections();
     await storage.saveLibrary(library);
     void maybeAutoSyncDrive();
   }catch(error){
-    library=previousLibrary;pendingImage.photoId=previousPhotoId;editingDetectionId=wasEditingId;
+    library=previousLibrary;pendingImage.photoId=previousPhotoId;editingDetectionId=wasEditingId;editingDraftProposalId=wasEditingDraftId;
     save.disabled=false;save.textContent='Try saving again';
     feedback.innerHTML=`<div class="feedback error"><strong>Could not save.</strong> ${escapeHtml(error instanceof Error?error.message:'Please try again.')}</div>`;
   }
@@ -419,7 +661,13 @@ async function saveRealDetection(){
 views.catch.addEventListener('cloud-catcher-select-detection',event=>{
   const detId=event.detail?.detectionId||'';
   if(!detId||!pendingImage)return;
-  editingDetectionId=detId;
+  if((pendingImage.draftProposals||[]).some(d=>d.id===detId)){
+    editingDetectionId=null;
+    editingDraftProposalId=detId;
+  }else{
+    editingDraftProposalId=null;
+    editingDetectionId=detId;
+  }
   renderCatch();
 });
 
@@ -894,6 +1142,7 @@ window.cloudCatcher={
   getProgress:(location=null)=>levelProgress(library,1,location),
   getStorageMode:()=>storageMode,
   configureVision:({endpoint}={})=>{if(typeof endpoint==='string'&&endpoint.trim())visionConfig.endpoint=endpoint.trim();return{...visionConfig}},
+  getLifeOsVisionStatus:()=>fetchLifeOsVisionStatus({endpoint:visionConfig.endpoint}),
   openInCatchForEdit,
   importCloudPhotos,
   exportAiSummary:(options={})=>buildAiSummary(library,options),

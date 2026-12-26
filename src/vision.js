@@ -1,9 +1,12 @@
 import { VISION_SCHEMA_VERSION, validateVisionSuggestions } from './vision-schema.js';
 
-export const DEFAULT_VISION_ENDPOINT = '/.netlify/functions/suggest-clouds';
+export const DEFAULT_LIFEOS_VISION_ENDPOINT = '/api/lifeos/cloud-suggestions';
+export const LEGACY_VISION_ENDPOINT = '/.netlify/functions/suggest-clouds';
+export const DEFAULT_VISION_ENDPOINT = DEFAULT_LIFEOS_VISION_ENDPOINT;
 export const VISION_MAX_DIMENSION = 1280;
 export const VISION_MAX_BYTES = 750_000;
 const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
 
 export class VisionError extends Error {
   constructor(code, message, status = 0) {
@@ -12,6 +15,27 @@ export class VisionError extends Error {
     this.code = code;
     this.status = status;
   }
+}
+
+function isLegacyEndpoint(endpoint) {
+  const clean = String(endpoint || '').trim();
+  if (!clean) return false;
+  if (clean === LEGACY_VISION_ENDPOINT || clean.includes('/.netlify/functions/suggest-clouds')) return true;
+  return false;
+}
+
+function mapServerErrorCode(code, status) {
+  if (code === 'vision_unconfigured') return 'unconfigured';
+  if (code === 'image_too_large') return 'too_large';
+  if (code) return code;
+  if (status === 401) return 'owner_auth_required';
+  if (status === 403) return 'owner_only';
+  if (status === 404) return 'unavailable';
+  if (status === 410) return 'legacy_route_retired';
+  if (status === 413) return 'too_large';
+  if (status === 429) return 'budget_exceeded';
+  if (status === 503) return 'unconfigured';
+  return 'server_error';
 }
 
 export function computeOrientedDimensions(width, height, maxDimension = VISION_MAX_DIMENSION, orientation = 1) {
@@ -121,7 +145,7 @@ async function sourceToDrawable(source) {
 
 /**
  * Draws a photo onto canvas upright, resizes within maxDimension, and re-encodes to JPEG
- * so 100% of EXIF/GPS metadata is stripped before sending to the server-side vision adapter.
+ * so 100% of EXIF/GPS metadata is stripped before sending to the owner-only LifeOS action.
  */
 export async function prepareVisionImage(source, {
   maxDimension = VISION_MAX_DIMENSION,
@@ -194,11 +218,93 @@ export function resetVisionClientCache() {
   completedRequests.clear();
 }
 
-export async function requestCloudSuggestions(prepared, {
-  endpoint = DEFAULT_VISION_ENDPOINT,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+/**
+ * Checks whether the current browser session is authorized as the LifeOS owner and
+ * retrieves provider, separate-billing, and budget metadata with zero billable calls.
+ */
+export async function fetchLifeOsVisionStatus({
+  endpoint = DEFAULT_LIFEOS_VISION_ENDPOINT,
+  timeoutMs = DEFAULT_STATUS_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
 } = {}) {
+  if (isLegacyEndpoint(endpoint)) {
+    throw new VisionError(
+      'legacy_route_retired',
+      'The legacy public cloud suggestion route is retired. Open Cloud Catcher via LifeOS to use Ask LifeOS.',
+      410,
+    );
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new VisionError('offline', 'You are offline. Ask LifeOS needs a connection — manual catching still works.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response;
+  try {
+    response = await fetchImpl(endpoint, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new VisionError('timeout', 'LifeOS check timed out. Manual catching still works.');
+    }
+    throw new VisionError('unavailable', 'Could not reach LifeOS. Open Cloud Catcher from your LifeOS session to use Ask LifeOS.');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let body = null;
+  try {
+    body = await response.json();
+  } catch (_) {
+    body = null;
+  }
+
+  if (!response.ok) {
+    const mappedCode = mapServerErrorCode(body?.error, response.status);
+    const defaultMessage = response.status === 401
+      ? 'Sign in to LifeOS as the owner to use Ask LifeOS. Public manual catching stays free and local.'
+      : response.status === 403
+        ? 'Only the LifeOS owner can use Ask LifeOS suggestions. Manual catching stays available.'
+        : response.status === 404
+          ? 'Ask LifeOS is only available when connected to your LifeOS server. Manual catching remains fully available here.'
+          : response.status === 410
+            ? 'The legacy public suggestion route is retired. Use Ask LifeOS from your LifeOS session.'
+            : 'LifeOS owner authorization check is unavailable right now. Zero billable calls were made.';
+    throw new VisionError(mappedCode, body?.message || defaultMessage, response.status);
+  }
+
+  if (!body || body.authorized !== true) {
+    throw new VisionError('owner_auth_required', 'LifeOS owner authorization could not be confirmed.', 401);
+  }
+
+  return body;
+}
+
+export async function requestCloudSuggestions(prepared, {
+  endpoint = DEFAULT_LIFEOS_VISION_ENDPOINT,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  optInConfirmed = false,
+} = {}) {
+  if (isLegacyEndpoint(endpoint)) {
+    throw new VisionError(
+      'legacy_route_retired',
+      'The legacy public cloud suggestion route is retired. Use the owner-only Ask LifeOS action instead.',
+      410,
+    );
+  }
+  if (optInConfirmed !== true) {
+    throw new VisionError(
+      'opt_in_required',
+      'Confirm the provider and separate billing disclosure before asking LifeOS for cloud suggestions.',
+      400,
+    );
+  }
   if (!prepared?.dataUrl || !prepared?.requestId) {
     throw new VisionError('invalid_image', 'Prepared vision image is missing.');
   }
@@ -221,10 +327,12 @@ export async function requestCloudSuggestions(prepared, {
     try {
       response = await fetchImpl(endpoint, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageDataUrl: prepared.dataUrl,
           requestId: prepared.requestId,
+          optInConfirmed: true,
         }),
         signal: controller.signal,
       });
@@ -232,7 +340,7 @@ export async function requestCloudSuggestions(prepared, {
       if (err?.name === 'AbortError') {
         throw new VisionError('timeout', 'Suggestion request timed out. Try again or classify manually.');
       }
-      throw new VisionError('offline', 'Could not reach the cloud vision service. Manual catching still works.');
+      throw new VisionError('offline', 'Could not reach the LifeOS cloud suggestion service. Manual catching still works.');
     } finally {
       clearTimeout(timer);
     }
@@ -245,9 +353,8 @@ export async function requestCloudSuggestions(prepared, {
     }
 
     if (!response.ok) {
-      const code = body?.error || (response.status === 503 ? 'unconfigured' : response.status === 413 ? 'too_large' : response.status === 429 ? 'budget_exceeded' : 'server_error');
-      const mappedCode = code === 'vision_unconfigured' ? 'unconfigured' : code === 'image_too_large' ? 'too_large' : code;
-      const msg = body?.message || `Vision suggestion failed (${response.status}). Manual catching still works.`;
+      const mappedCode = mapServerErrorCode(body?.error, response.status);
+      const msg = body?.message || `LifeOS suggestion failed (${response.status}). Manual catching still works.`;
       throw new VisionError(mappedCode, msg, response.status);
     }
 
@@ -262,6 +369,8 @@ export async function requestCloudSuggestions(prepared, {
       ...validated,
       requestId: body?.requestId || prepared.requestId,
       deduplicated: Boolean(body?.deduplicated),
+      provider: body?.provider || 'openai-responses',
+      proposalsOnly: true,
       usage: body?.usage || { bytesSent: prepared.bytesSent || 0, estimatedCostUsd: 0 },
     };
     completedRequests.set(cacheKey, result);

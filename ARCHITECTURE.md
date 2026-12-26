@@ -26,7 +26,7 @@ Human UI        Browser/AI automation
        Export / import JSON
 ```
 
-Netlify serves the static application only. There are no deployed Functions, Blob-backed records, image endpoints, REST mutations or MCP server in the MVP.
+Netlify serves the static application only. There are no deployed Functions, Blob-backed records, image endpoints, REST mutations or MCP server in the MVP. The legacy `/.netlify/functions/suggest-clouds` endpoint has been retired. Optional cloud vision suggestions (`#18`, reusing the `#10` proposal contract) route strictly through an explicit, owner-only LifeOS action (`/api/lifeos/cloud-suggestions`) with fail-closed server-side owner verification, separate-billing disclosure before opt-in, an atomic persistent budget/rate-limit store (`server/vision-budget-store.mjs`), and editable proposals that never write to the Atlas or Drive until confirmed manually. Manual Catch and Atlas remain public, offline-first, and free.
 
 ## Domain and persistence
 
