@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { LEVEL_ONE } from '../src/taxonomy.js';
 import { hasExifMetadata, parseExifMetadata, stripJpegMetadata } from '../src/exif.js';
 import { DEFAULT_VISION_MODEL, estimateVisionCost } from '../src/vision-schema.js';
 import { computeOrientedDimensions } from '../src/vision.js';
-import { createVisionHandler } from '../server/vision-adapter.mjs';
+import { LIFEOS_VISION_ENDPOINT, createLifeOsVisionHandler } from '../server/vision-adapter.mjs';
 
 function buildFixtureJpeg({ orientation = 1, includeGps = false, payloadSize = 900 } = {}) {
   const tiff = new Uint8Array(180);
@@ -226,9 +229,17 @@ const mockFetch = async () => {
   }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 };
 
+const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'cc-vision-bench-'));
+try {
+const budgetFilePath = path.join(tmpDir, 'budget.json');
+const missingKeyBudgetPath = path.join(tmpDir, 'missing-key-budget.json');
+const ownerOk = async () => ({ ok: true, ownerId: 'benchmark@lifeos.local', authMode: 'lifeos_session' });
+
 const logs = [];
-const handler = createVisionHandler({
+const handler = createLifeOsVisionHandler({
   apiKey: liveMode ? process.env.OPENAI_API_KEY : 'benchmark-mock-key',
+  verifyOwner: ownerOk,
+  budgetFilePath,
   fetchImpl: liveMode ? globalThis.fetch : mockFetch,
   logger: entry => logs.push(entry),
 });
@@ -258,10 +269,10 @@ for (const fx of FIXTURES) {
 
   const dataUrl = `data:image/jpeg;base64,${Buffer.from(rawJpeg).toString('base64')}`;
   const reqId = `bench-${fx.id}-0001`;
-  const res = await handler(new Request('http://localhost/.netlify/functions/suggest-clouds', {
+  const res = await handler(new Request(`http://localhost${LIFEOS_VISION_ENDPOINT}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ imageDataUrl: dataUrl, requestId: reqId }),
+    body: JSON.stringify({ imageDataUrl: dataUrl, requestId: reqId, optInConfirmed: true }),
   }));
   assert.equal(res.status, 200, `${fx.id} status`);
   const body = await res.json();
@@ -274,10 +285,10 @@ for (const fx of FIXTURES) {
 
   if (fx.id === 'poor-connection-retry') {
     const beforeCalls = upstreamCalls;
-    const retryRes = await handler(new Request('http://localhost/.netlify/functions/suggest-clouds', {
+    const retryRes = await handler(new Request(`http://localhost${LIFEOS_VISION_ENDPOINT}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageDataUrl: dataUrl, requestId: reqId }),
+      body: JSON.stringify({ imageDataUrl: dataUrl, requestId: reqId, optInConfirmed: true }),
     }));
     const retryBody = await retryRes.json();
     retryDeduped = retryBody.deduplicated === true && upstreamCalls === beforeCalls;
@@ -285,11 +296,16 @@ for (const fx of FIXTURES) {
 }
 
 // Verify missing-key resilience separately
-const missingKeyHandler = createVisionHandler({ apiKey: '', logger: () => {} });
-const missingKeyRes = await missingKeyHandler(new Request('http://localhost/.netlify/functions/suggest-clouds', {
+const missingKeyHandler = createLifeOsVisionHandler({
+  apiKey: '',
+  verifyOwner: ownerOk,
+  budgetFilePath: missingKeyBudgetPath,
+  logger: () => {},
+});
+const missingKeyRes = await missingKeyHandler(new Request(`http://localhost${LIFEOS_VISION_ENDPOINT}`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ imageDataUrl: `data:image/jpeg;base64,${Buffer.from(buildFixtureJpeg()).toString('base64')}` }),
+  body: JSON.stringify({ imageDataUrl: `data:image/jpeg;base64,${Buffer.from(buildFixtureJpeg()).toString('base64')}`, optInConfirmed: true }),
 }));
 assert.equal(missingKeyRes.status, 503);
 
@@ -300,6 +316,7 @@ assert.doesNotMatch(logStr, /benchmark-mock-key/);
 
 const summary = {
   mode: liveMode ? 'live-openai' : 'deterministic-mock',
+  endpoint: LIFEOS_VISION_ENDPOINT,
   model: DEFAULT_VISION_MODEL,
   fixtures: FIXTURES.length,
   labelCorrectness: `${labelMatches}/${FIXTURES.length}`,
@@ -317,3 +334,6 @@ const summary = {
 };
 
 console.log(JSON.stringify(summary, null, 2));
+} finally {
+  await rm(tmpDir, { recursive: true, force: true });
+}
