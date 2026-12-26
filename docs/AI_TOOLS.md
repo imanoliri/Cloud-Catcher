@@ -4,12 +4,12 @@ The MVP deliberately exposes no public remote AI endpoint, OpenAPI service or MC
 
 AI assistance remains possible through the local page:
 
-1. Inspect user-provided photos with permission.
-2. Identify cloud genera and normalized regions.
-3. In an authorized Cloud Catcher browser session, call `window.cloudCatcher.importCloudPhotos(...)` once for the batch.
-4. Alternatively, produce a self-contained Cloud Catcher JSON archive for explicit import.
+1. From **Data** or **Atlas**, tap **Export AI Summary JSON** (or **Copy AI Summary JSON**) to get a metadata-only summary (`format: "cloud-catcher-ai-summary"`) containing Level 1 confirmed progress, missing genera, status counts, and `Needs Review` normalized `0..1` rects with zero `imageRef`, Drive tokens, or photo URLs.
+2. Optionally inspect user-provided photos with permission, keeping photo ingestion/vision completely independent of ChatGPT.
+3. Paste or upload a proposal JSON batch in **Data → AI Local Handoff**, or call `window.cloudCatcher.importProposals(...)` (which validates schema/bounds/control characters, **always forces `status: "proposed"`**, and delegates to `window.cloudCatcher.importCloudPhotos(...)`).
+4. Confirm or reject proposals manually inside **Atlas → Needs Review** — manual confirmation remains the sole progress gate.
 5. Use `updateDetection` for corrections instead of duplicating records.
 
-Use `confirmed` only for reliable identifications and `proposed` when human review is useful. One photo may contain multiple detections. Originals must not be uploaded to Cloud Catcher's Netlify site.
+For direct local batch ingestion with reliable human review, `window.cloudCatcher.importCloudPhotos(...)` remains available. Originals must not be uploaded to Cloud Catcher's Netlify site.
 
 A future remote connector should target the user's chosen private provider, such as Google Drive, and still represent the same logical atlas. It requires authentication, explicit consent, quotas and conflict resolution before remote writes are enabled.

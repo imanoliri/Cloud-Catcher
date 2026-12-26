@@ -489,3 +489,147 @@ test('Google Drive two-profile backup, restore, conflict resolution, revoked con
     await ctxB.close();
   }
 });
+
+test('AI local handoff exports metadata-only summary and imports validated proposals as proposed across IndexedDB and Drive modes',async({page})=>{
+  const drive=createSharedMockDrive();
+  await drive.attach(page);
+  const imgUrl=`data:image/svg+xml,${encodeURIComponent(tinySvg)}`;
+
+  await page.evaluate(async imageDataUrl=>{
+    await window.cloudCatcher.importCloudPhotos({
+      session:{name:'Handoff outing',location:'San Sebastián'},
+      defaults:{location:'San Sebastián',source:'playwright'},
+      catches:[{
+        originalName:'handoff-sky.svg',
+        imageDataUrl,
+        detections:[
+          {cloudTypeId:'cumulus',confidence:.92,status:'confirmed',region:{type:'rect',x:.1,y:.1,width:.4,height:.4}},
+          {cloudTypeId:'altocumulus',confidence:.71,status:'proposed',explanation:'Patchy roll with https://drive.google.com/secret and ya29.secretToken99',region:{type:'rect',x:.5,y:.2,width:.7,height:.4}},
+        ],
+      }],
+    });
+  },imgUrl);
+
+  // Connect mock Drive with a fake token and back up
+  await page.evaluate(()=>window.cloudCatcher.connectDrive({accessToken:'ya29.fake-drive-token-999'}));
+  await page.evaluate(()=>window.cloudCatcher.backupToDrive());
+
+  // Navigate to Data and check overflow + one-tap metadata-only export
+  await page.getByRole('button',{name:'Data'}).click();
+  await expect(page.locator('#export-ai-summary')).toBeVisible();
+  const dataOverflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(dataOverflow).toBeLessThanOrEqual(1);
+
+  await page.evaluate(()=>Object.defineProperty(navigator,'canShare',{configurable:true,value:()=>false}));
+  const downloadPromise=page.waitForEvent('download');
+  await page.locator('#export-ai-summary').click();
+  const download=await downloadPromise;
+  const expectedName=`cloud-catcher-ai-summary-${new Date().toISOString().slice(0,10)}.json`;
+  expect(download.suggestedFilename()).toBe(expectedName);
+
+  const fs=await import('node:fs/promises');
+  const exportText=await fs.readFile(await download.path(),'utf8');
+  for(const forbidden of ['imageRef','data:image/','ya29.','gdrive-','googleapis.com','drive.google.com','https://']){
+    expect(exportText).not.toContain(forbidden);
+  }
+  const summary=JSON.parse(exportText);
+  expect(summary.format).toBe('cloud-catcher-ai-summary');
+  expect(summary.privacy.metadataOnly).toBe(true);
+  expect(summary.level1.caught).toBe(1);
+  expect(summary.level1.missingGenera).toHaveLength(9);
+  expect(summary.counts.byStatus).toEqual({confirmed:1,proposed:1,rejected:0});
+  expect(summary.needsReview).toHaveLength(1);
+  expect(summary.needsReview[0].region).toEqual({type:'rect',x:0.5,y:0.2,width:0.5,height:0.4});
+
+  // Invalid proposal payload is rejected without mutating library
+  await page.locator('#proposal-json-input').fill('{"catches":[{"detections":[{"cloudTypeId":"invalid-cloud"}]}]}');
+  await page.locator('#import-proposals-btn').click();
+  await expect(page.locator('#handoff-feedback .feedback.error')).toContainText('not a valid Level 1 genus');
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
+
+  // Spy on window.cloudCatcher.importCloudPhotos and import a proposal claiming status: 'confirmed'
+  await page.evaluate(()=>{
+    window.__importCalls=0;
+    const orig=window.cloudCatcher.importCloudPhotos;
+    window.cloudCatcher.importCloudPhotos=async(...args)=>{
+      window.__importCalls++;
+      return orig(...args);
+    };
+  });
+  const pastedPayload={
+    defaults:{location:'San Sebastián',source:'local-ai'},
+    catches:[{
+      originalName:'pasted-proposal.jpg',
+      detections:[{
+        cloudTypeId:'cirrus',
+        status:'confirmed',
+        confidence:1.2,
+        region:{type:'rect',x:-0.1,y:0.2,width:1.3,height:0.4},
+        notes:'Wispy\r\n\u0007streaks',
+      }],
+    }],
+  };
+  await page.locator('#proposal-json-input').fill(JSON.stringify(pastedPayload));
+  await page.locator('#import-proposals-btn').click();
+  await expect(page.locator('#handoff-feedback')).toContainText('forced to "proposed"');
+  await expect(page.locator('#handoff-feedback')).toContainText('clamped to 0..1');
+  expect(await page.evaluate(()=>window.__importCalls)).toBe(1);
+
+  // Verify forced proposed + clamped rect + unchanged confirmed progress
+  const afterPaste=await page.evaluate(()=>({
+    progress:window.cloudCatcher.getProgress().caught,
+    det:window.cloudCatcher.getLibrary().detections.find(d=>d.cloudTypeId==='cirrus'),
+  }));
+  expect(afterPaste.progress).toBe(1);
+  expect(afterPaste.det.status).toBe('proposed');
+  expect(afterPaste.det.confidence).toBe(1);
+  expect(afterPaste.det.region).toEqual({type:'rect',x:0,y:0.2,width:1,height:0.4});
+  expect(afterPaste.det.notes).toBe('Wispy streaks');
+
+  // Upload a second proposal JSON file requesting status: 'confirmed'
+  const uploadedPayload={
+    defaults:{location:'San Sebastián',source:'local-ai-file'},
+    catches:[{
+      originalName:'uploaded-proposal.jpg',
+      detections:[{
+        cloudTypeId:'stratus',
+        status:'confirmed',
+        confidence:0.62,
+        region:{type:'rect',x:0.1,y:0.3,width:0.5,height:0.4},
+      }],
+    }],
+  };
+  await page.locator('#import-proposals-file').setInputFiles({
+    name:'proposal.json',
+    mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify(uploadedPayload)),
+  });
+  await expect.poll(()=>page.evaluate(()=>window.__importCalls)).toBe(2);
+  expect(await page.evaluate(()=>window.cloudCatcher.getProgress().caught)).toBe(1);
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.find(d=>d.cloudTypeId==='stratus').status)).toBe('proposed');
+
+  // Open Atlas via handoff CTA -> 3 Needs Review items, 1/10 confirmed, test Atlas export & overflow
+  await page.locator('#handoff-open-atlas').click();
+  await expect(page.getByRole('heading',{name:/Needs Review \(3\)/})).toBeVisible();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('1/10');
+  const atlasOverflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(atlasOverflow).toBeLessThanOrEqual(1);
+
+  const atlasDownloadPromise=page.waitForEvent('download');
+  await page.locator('#atlas-export-ai-summary').click();
+  expect((await atlasDownloadPromise).suggestedFilename()).toBe(expectedName);
+  await expect(page.locator('#atlas-handoff-feedback')).toContainText('zero image data');
+
+  // Confirm one imported metadata-only proposal -> progress moves to 2/10, persists across reload, syncs cleanly to Drive
+  const cirrusCard=page.locator('.review-card').filter({has:page.locator('.review-type option:checked',{hasText:'Cirrus'})});
+  await cirrusCard.locator('[data-review-action="confirm"]').click();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('2/10');
+
+  await page.reload();
+  await page.getByRole('button',{name:'Atlas'}).click();
+  await expect(page.locator('.stats .stat strong').first()).toHaveText('2/10');
+
+  await page.evaluate(()=>window.cloudCatcher.connectDrive({accessToken:'ya29.fake-drive-token-999'}));
+  const syncRes=await page.evaluate(()=>window.cloudCatcher.syncDrive());
+  expect(syncRes.status).toBe('synced');
+});
