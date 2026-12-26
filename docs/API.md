@@ -15,6 +15,8 @@ The programmatic in-page interface remains `window.cloudCatcher`:
 - `addPhoto(data)` and `updatePhoto(id, patch)` create or edit photo metadata.
 - `addDetection(data)` and `updateDetection(id, patch)` create, redraw region, confirm, reject, or annotate detections (supporting optional `explanation` and `alternatives[]`).
 - `openInCatchForEdit(photoId, detectionId)` opens a stored photo in Catch with an existing region selected for visual redraw/refinement.
+- `exportAiSummary(options?)` returns a pure metadata-only AI summary JSON object (`format: "cloud-catcher-ai-summary"`): Level 1 confirmed progress, missing genera, status counts, location progress, and `Needs Review` entries with normalized `0..1` rects. Never includes `imageRef`, `snippetRef`, Drive IDs/tokens, or photo URLs.
+- `importProposals(payload)` validates a proposal JSON string or object (schema, taxonomy IDs, finite/clamped `0..1` regions, control-character stripping, no external URLs or `/api/` media references), **always forces `status: "proposed"`** even if input says `"confirmed"`, and imports through `window.cloudCatcher.importCloudPhotos()`.
 
 ### `importCloudPhotos(batch)`
 

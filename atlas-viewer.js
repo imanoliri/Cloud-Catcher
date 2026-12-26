@@ -28,6 +28,7 @@ dialog.addEventListener('click',event=>{if(event.target===dialog)close()});
 dialog.addEventListener('cancel',event=>{event.preventDefault();close()});
 
 let activeMode='crop';
+const PLACEHOLDER_CLOUD_IMAGE=`data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" fill="#eaf6ff"/><text x="160" y="132" text-anchor="middle" font-size="72" fill="#9bc2df">☁</text></svg>')}`;
 
 function boundsOf(region){
   if(region?.type==='polygon'&&Array.isArray(region.points)&&region.points.length){
@@ -83,6 +84,8 @@ async function renderDetectionModal(detId){
     }else{
       img.src=photo.imageRef;
     }
+  }else{
+    img.src=PLACEHOLDER_CLOUD_IMAGE;
   }
 
   const name=det.cloudTypeId==='unknown'?'Unknown cloud':(type?.name||det.cloudTypeId);
@@ -175,6 +178,7 @@ async function renderDetectionModal(detId){
   const redrawBtn=document.createElement('button');
   redrawBtn.type='button';
   redrawBtn.textContent='Redraw region';
+  redrawBtn.disabled=!photo.imageRef;
   redrawBtn.addEventListener('click',async()=>{
     close();
     await window.cloudCatcher.openInCatchForEdit(photo.id,det.id);

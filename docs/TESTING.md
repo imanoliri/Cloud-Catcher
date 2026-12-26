@@ -21,5 +21,6 @@ Playwright starts the freshly built static `dist` site with a Pixel 7 profile. R
 6. Optional Google Drive folder sync (`F12`): provider parity, folder-ID validation, manifest + immutable original byte savings, restore idempotence, two-profile concurrent edits + conflict resolution (`local`/`remote`/`keep-both`), offline & `401` revoked-consent recovery, metered auto-sync guard, and disconnect safety.
 7. IndexedDB persistence and legacy `localStorage` migration.
 8. Data storage-footprint visibility, native share / download export, and legacy reference rejection.
+9. AI Local Handoff (`#11` Slice 1): metadata-only AI summary export (zero `imageRef`/tokens/URLs, normalized `0..1` rects, Drive/IndexedDB compatibility), strict proposal import validation (forced `status: "proposed"`, coordinate clamping, control-char stripping, invalid payload rejection), and mobile (`Pixel 7`) + desktop (`1280×800`) Data/Atlas UI handoff.
 
 Node repository guards verify that the static build contains every browser asset and that deployment configuration remains 100% static with no Netlify Functions, Blobs, or unauthenticated remote writes.

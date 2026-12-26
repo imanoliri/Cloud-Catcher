@@ -4,6 +4,7 @@ import {parseExifMetadata} from './src/exif.js';
 import {canonicalizeLibraryMedia,createDefaultStorageProvider,downloadBlob} from './src/storage.js';
 import {DRIVE_SCOPE,DriveSyncController,requestGoogleDriveToken} from './src/drive-sync.js';
 import {DEFAULT_VISION_ENDPOINT,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
+import {buildAiSummary,buildAiSummaryBlob,validateProposalImportPayload} from './src/ai-handoff.js';
 
 const storage=createDefaultStorageProvider();
 const storageMode=storage.mode==='lifeos'?'lifeos':'browser';
@@ -20,6 +21,9 @@ let imageQuizExampleIndex=0;
 let imageQuizAnswered=false;
 let definitionQuizCurrent=null;
 let definitionQuizAnswered=false;
+let handoffFeedback=null;
+let handoffDraft='';
+let atlasHandoffFeedback='';
 
 const escapeHtml=(v='')=>String(v).replace(/[&<>'\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','\"':'&quot;'}[c]));
 const shuffle=a=>[...a].sort(()=>Math.random()-.5);
@@ -366,7 +370,7 @@ async function suggestCatches(){
 function regionBounds(region){return region.type==='polygon'?{x:Math.min(...region.points.map(p=>p[0])),y:Math.min(...region.points.map(p=>p[1])),width:Math.max(...region.points.map(p=>p[0]))-Math.min(...region.points.map(p=>p[0])),height:Math.max(...region.points.map(p=>p[1]))-Math.min(...region.points.map(p=>p[1]))}:region}
 function detectionCrop(d,className=''){
   const photo=library.photos.find(value=>value.id===d.photoId);
-  if(!photo?.imageRef)return d.snippetRef?`<img class="${className}" src="${escapeHtml(d.snippetRef)}" alt="Cloud crop" loading="lazy" decoding="async">`:'';
+  if(!photo?.imageRef)return d.snippetRef?`<img class="${className}" src="${escapeHtml(d.snippetRef)}" alt="Cloud crop" loading="lazy" decoding="async">`:`<div class="photo-thumb photo-placeholder ${className}" aria-label="Metadata-only observation">☁</div>`;
   const raw=regionBounds(d.region),b={...raw,width:Math.max(raw.width,.0001),height:Math.max(raw.height,.0001)},ratio=photo.width&&photo.height?(photo.width*b.width)/(photo.height*b.height):4/3;
   return `<div class="crop-frame ${className}" style="position:relative;display:block;width:100%;overflow:hidden;background:#edf5fa;aspect-ratio:${ratio}" data-crop="${escapeHtml(JSON.stringify(b))}"><img src="${escapeHtml(photo.imageRef)}" alt="Cloud crop" loading="lazy" decoding="async" style="position:absolute;max-width:none;object-fit:fill;width:${100/b.width}%;height:${100/b.height}%;left:${-100*b.x/b.width}%;top:${-100*b.y/b.height}%"></div>`;
 }
@@ -428,10 +432,14 @@ function renderReviewQueue(){
     const confPct=d.confidence==null?'':Math.round(d.confidence*100);
     const alts=Array.isArray(d.alternatives)?d.alternatives:[];
     const isUnknown=d.cloudTypeId==='unknown';
+    const hasOriginal=Boolean(photo?.imageRef);
+    const thumbHtml=hasOriginal||d.snippetRef
+      ?detectionCrop(d)
+      :'<div class="photo-thumb photo-placeholder" aria-label="Metadata-only proposal">☁</div>';
     const unknownBadge=isUnknown?'<p class="unknown-badge">Unknown genus (needs classification)</p>':'';
     const placeholderOpt=isUnknown?'<option value="" selected>Choose cloud genus…</option>':'';
     return `<article class="review-card ${isUnknown?'is-unknown':''}" data-review-id="${escapeHtml(d.id)}">
-      <div class="review-thumb" data-detection-id="${escapeHtml(d.id)}" role="button" tabindex="0">${detectionCrop(d)}</div>
+      <div class="review-thumb" data-detection-id="${escapeHtml(d.id)}" role="button" tabindex="0">${thumbHtml}</div>
       <div class="review-body">
         <p class="cloud-code">${escapeHtml(photo?.location||'Unknown')} · ${escapeHtml((photo?.observedAt||'').slice(0,10))} · ${escapeHtml(d.source||'ai')}</p>
         ${unknownBadge}
@@ -444,7 +452,7 @@ function renderReviewQueue(){
         </div>
         <div class="toolbar review-actions">
           <button type="button" class="primary" data-review-action="confirm" ${isUnknown?'disabled':''}>Confirm</button>
-          <button type="button" data-review-action="redraw">Redraw</button>
+          <button type="button" data-review-action="redraw" ${hasOriginal?'':'disabled'}>Redraw</button>
           <button type="button" data-review-action="reject">Reject</button>
         </div>
       </div>
@@ -517,11 +525,47 @@ function wireReviewQueueHandlers(){
 
 function renderAtlas(){
   const progress=levelProgress(library),locations=locationCollections(library),confirmed=library.detections.filter(d=>d.status==='confirmed'),visible=library.detections.filter(d=>d.status!=='rejected');
-  views.atlas.innerHTML=`<div class="panel"><p class="eyebrow">Cloud Atlas</p><h2>Level 1 collection</h2><div class="stats"><div class="stat"><strong>${progress.caught}/${progress.required}</strong>types caught</div><div class="stat"><strong>${progress.complete?'Complete':'In progress'}</strong>level status</div><div class="stat"><strong>${library.photos.length}</strong>photos</div><div class="stat"><strong>${confirmed.length}</strong>confirmed clouds</div></div>${renderReviewQueue()}<div class="grid">${LEVEL_ONE.map(c=>{const d=confirmed.find(x=>x.cloudTypeId===c.id)||visible.find(x=>x.cloudTypeId===c.id);return`<article class="cloud-card ${d?'':'reference-card'} ${d&&d.status!=='confirmed'?'proposed-card':''}" ${d?`data-detection-id="${escapeHtml(d.id)}"`:''}>${d?detectionCrop(d,'card-photo'):referenceArt(c)}<div class="cloud-copy"><p class="cloud-code">${c.code} · ${c.family}</p><h3>${c.name}</h3><p class="cloud-summary">${d?c.summary:c.clue}</p>${!d?'<p class="not-caught">Reference example — not your catch</p>':''}</div></article>`}).join('')}</div><h2>Photo journal</h2>${renderAtlasFilters()}${renderPhotoJournal()}<h2>Location cards</h2><div class="grid">${locations.map(p=>`<article class="cloud-card ${p.complete?'':'locked'}"><div class="cloud-copy"><p class="cloud-code">Level ${p.level}</p><h3>${escapeHtml(p.location)}</h3><p>${p.caught}/${p.required} cloud genera caught here</p></div></article>`).join('')}</div></div>`;
+  const handoffMsg=atlasHandoffFeedback?`<div class="feedback">${escapeHtml(atlasHandoffFeedback)}</div>`:'';
+  views.atlas.innerHTML=`<div class="panel"><p class="eyebrow">Cloud Atlas</p><h2>Level 1 collection</h2><div class="stats"><div class="stat"><strong>${progress.caught}/${progress.required}</strong>types caught</div><div class="stat"><strong>${progress.complete?'Complete':'In progress'}</strong>level status</div><div class="stat"><strong>${library.photos.length}</strong>photos</div><div class="stat"><strong>${confirmed.length}</strong>confirmed clouds</div></div><div class="toolbar"><button id="atlas-export-ai-summary" type="button">Export AI Summary JSON</button><button id="atlas-import-proposals" type="button">Import proposals</button></div><div id="atlas-handoff-feedback" role="status" aria-live="polite">${handoffMsg}</div>${renderReviewQueue()}<div class="grid">${LEVEL_ONE.map(c=>{const d=confirmed.find(x=>x.cloudTypeId===c.id)||visible.find(x=>x.cloudTypeId===c.id);return`<article class="cloud-card ${d?'':'reference-card'} ${d&&d.status!=='confirmed'?'proposed-card':''}" ${d?`data-detection-id="${escapeHtml(d.id)}"`:''}>${d?detectionCrop(d,'card-photo'):referenceArt(c)}<div class="cloud-copy"><p class="cloud-code">${c.code} · ${c.family}</p><h3>${c.name}</h3><p class="cloud-summary">${d?c.summary:c.clue}</p>${!d?'<p class="not-caught">Reference example — not your catch</p>':''}</div></article>`}).join('')}</div><h2>Photo journal</h2>${renderAtlasFilters()}${renderPhotoJournal()}<h2>Location cards</h2><div class="grid">${locations.map(p=>`<article class="cloud-card ${p.complete?'':'locked'}"><div class="cloud-copy"><p class="cloud-code">Level ${p.level}</p><h3>${escapeHtml(p.location)}</h3><p>${p.caught}/${p.required} cloud genera caught here</p></div></article>`).join('')}</div></div>`;
   wireReviewQueueHandlers();
+  views.atlas.querySelector('#atlas-export-ai-summary')?.addEventListener('click',async()=>{
+    const el=views.atlas.querySelector('#atlas-handoff-feedback');
+    try{
+      const summary=await shareOrDownloadAiSummary();
+      atlasHandoffFeedback=`Exported metadata-only AI summary (${summary.level1.caught}/${summary.level1.required} confirmed, ${summary.needsReview.length} needs review, zero image data).`;
+      if(el)el.innerHTML=`<div class="feedback">${escapeHtml(atlasHandoffFeedback)}</div>`;
+    }catch(error){
+      const message=error instanceof Error?error.message:'Could not export AI summary.';
+      atlasHandoffFeedback='';
+      if(el)el.innerHTML=`<div class="feedback error">${escapeHtml(message)}</div>`;
+    }
+  });
+  views.atlas.querySelector('#atlas-import-proposals')?.addEventListener('click',()=>{
+    showView('data');
+    views.data.querySelector('#proposal-json-input')?.focus();
+  });
   views.atlas.querySelector('#atlas-filter-status')?.addEventListener('change',e=>{atlasFilters.status=e.target.value;renderAtlas()});
   views.atlas.querySelector('#atlas-filter-genus')?.addEventListener('change',e=>{atlasFilters.genus=e.target.value;renderAtlas()});
   views.atlas.querySelector('#atlas-filter-location')?.addEventListener('change',e=>{atlasFilters.location=e.target.value;renderAtlas()});
+}
+
+async function shareOrDownloadAiSummary(){
+  const summary=buildAiSummary(library);
+  const filename=`cloud-catcher-ai-summary-${new Date().toISOString().slice(0,10)}.json`;
+  const blob=buildAiSummaryBlob(library,{exportedAt:summary.exportedAt});
+  const file=new File([blob],filename,{type:'application/json'});
+  if(navigator.share&&navigator.canShare?.({files:[file]})){
+    try{await navigator.share({files:[file],title:'Cloud Catcher AI Summary',text:'Metadata-only Cloud Catcher summary (zero image data or credentials).'});return summary}
+    catch(error){if(error instanceof DOMException&&error.name==='AbortError')return summary}
+  }
+  downloadBlob(blob,filename);
+  return summary;
+}
+
+async function importValidatedProposals(input){
+  const validated=validateProposalImportPayload(input);
+  const imported=await window.cloudCatcher.importCloudPhotos(validated.batch);
+  return{...imported,stats:validated.stats};
 }
 
 async function shareOrDownloadArchive(){
@@ -688,13 +732,115 @@ function wireDriveSection(){
   });
 }
 
+function renderHandoffFeedbackHtml(){
+  if(!handoffFeedback)return '';
+  const cta=handoffFeedback.showAtlasCta?'<div class="toolbar"><button id="handoff-open-atlas" class="primary" type="button">Review in Atlas</button></div>':'';
+  return `<div class="feedback ${handoffFeedback.isError?'error':''} handoff-feedback"><span>${escapeHtml(handoffFeedback.text)}</span>${cta}</div>`;
+}
+
+function renderHandoffSection(){
+  return `<section class="handoff-panel" aria-labelledby="handoff-title">
+    <p class="eyebrow">AI Local Handoff</p>
+    <h3 id="handoff-title">Metadata-only AI summary & proposal import</h3>
+    <p class="muted">Export a small metadata-only JSON summary with Level 1 progress, missing genera, counts, and Needs Review regions. Zero <code>imageRef</code> data, Drive tokens, or photo URLs are ever included. Imported proposals are validated and always forced to <code>status: "proposed"</code> until you confirm them inside Atlas.</p>
+    <div class="toolbar">
+      <button id="export-ai-summary" type="button" class="primary">Export AI Summary JSON</button>
+      <button id="copy-ai-summary" type="button">Copy AI Summary JSON</button>
+    </div>
+    <label for="proposal-json-input">Paste proposal JSON</label>
+    <textarea id="proposal-json-input" class="handoff-textarea" rows="5" placeholder='{"catches":[{"originalName":"sky.jpg","detections":[{"cloudTypeId":"cirrus","confidence":0.8,"region":{"type":"rect","x":0.1,"y":0.1,"width":0.5,"height":0.4}}]}]}'>${escapeHtml(handoffDraft)}</textarea>
+    <div class="toolbar">
+      <button id="import-proposals-btn" type="button" class="primary">Import proposals</button>
+      <label class="button file-label">Upload proposal JSON<input id="import-proposals-file" type="file" accept="application/json,.json"></label>
+    </div>
+    <div id="handoff-feedback" role="status" aria-live="polite">${renderHandoffFeedbackHtml()}</div>
+  </section>`;
+}
+
+function formatProposalImportSuccess(stats){
+  const parts=[`Imported ${stats.detections} proposed detection${stats.detections===1?'':'s'} across ${stats.catches} catch${stats.catches===1?'':'es'}.`];
+  if(stats.forcedProposedCount>0){
+    parts.push(`${stats.forcedProposedCount} non-proposed status${stats.forcedProposedCount===1?'':'es'} forced to "proposed".`);
+  }
+  if(stats.clampedRegionsCount>0){
+    parts.push(`${stats.clampedRegionsCount} region${stats.clampedRegionsCount===1?'':'s'} clamped to 0..1 bounds.`);
+  }
+  parts.push('Manual confirmation inside Atlas remains required.');
+  return parts.join(' ');
+}
+
+function wireHandoffSection(){
+  const feedbackEl=views.data.querySelector('#handoff-feedback');
+  const setHandoffFeedback=(text,isError=false,showAtlasCta=false)=>{
+    handoffFeedback={text,isError,showAtlasCta};
+    if(!feedbackEl)return;
+    feedbackEl.innerHTML=renderHandoffFeedbackHtml();
+    feedbackEl.querySelector('#handoff-open-atlas')?.addEventListener('click',()=>showView('atlas'));
+  };
+  views.data.querySelector('#handoff-open-atlas')?.addEventListener('click',()=>showView('atlas'));
+  views.data.querySelector('#proposal-json-input')?.addEventListener('input',e=>{
+    handoffDraft=e.target.value;
+  });
+  views.data.querySelector('#export-ai-summary')?.addEventListener('click',async()=>{
+    try{
+      const summary=await shareOrDownloadAiSummary();
+      setHandoffFeedback(`Exported metadata-only AI summary (${summary.level1.caught}/${summary.level1.required} confirmed, ${summary.needsReview.length} needs review, zero image data).`,false,false);
+    }catch(error){
+      setHandoffFeedback(error instanceof Error?error.message:'Could not export AI summary.',true,false);
+    }
+  });
+  views.data.querySelector('#copy-ai-summary')?.addEventListener('click',async()=>{
+    const json=JSON.stringify(buildAiSummary(library),null,2);
+    if(!navigator.clipboard?.writeText){
+      setHandoffFeedback('Clipboard access is unavailable here. Use Export AI Summary JSON to save the file instead.',true,false);
+      return;
+    }
+    try{
+      await navigator.clipboard.writeText(json);
+      setHandoffFeedback('Copied metadata-only AI summary JSON to clipboard (zero image data or credentials).',false,false);
+    }catch(_){
+      setHandoffFeedback('Could not copy to clipboard. Use Export AI Summary JSON to save the file instead.',true,false);
+    }
+  });
+  views.data.querySelector('#import-proposals-btn')?.addEventListener('click',async()=>{
+    const textarea=views.data.querySelector('#proposal-json-input');
+    const raw=textarea?.value??handoffDraft;
+    if(!String(raw||'').trim()){
+      setHandoffFeedback('Paste a proposal JSON payload or upload a JSON file first.',true,false);
+      return;
+    }
+    try{
+      const result=await window.cloudCatcher.importProposals(raw);
+      handoffDraft='';
+      handoffFeedback={text:formatProposalImportSuccess(result.stats),isError:false,showAtlasCta:true};
+      renderData();
+    }catch(error){
+      setHandoffFeedback(error instanceof Error?error.message:'Proposal JSON could not be imported.',true,false);
+    }
+  });
+  views.data.querySelector('#import-proposals-file')?.addEventListener('change',async e=>{
+    const file=e.target.files?.[0];
+    if(!file)return;
+    try{
+      const text=await file.text();
+      const result=await window.cloudCatcher.importProposals(text);
+      handoffFeedback={text:formatProposalImportSuccess(result.stats),isError:false,showAtlasCta:true};
+      e.target.value='';
+      renderData();
+    }catch(error){
+      setHandoffFeedback(error instanceof Error?error.message:'Proposal JSON file could not be imported.',true,false);
+      e.target.value='';
+    }
+  });
+}
+
 function renderData(){
   const proposed=library.detections.filter(d=>d.status==='proposed').length;
   const approxBytes=new Blob([JSON.stringify(canonicalizeLibraryMedia(library))]).size;
   const heading=storageMode==='lifeos'?'Connected to private LifeOS tailnet atlas':'Stored privately in this browser';
   const desc=storageMode==='lifeos'?'Photos and observations sync to your private LifeOS server over your tailnet. You can still export a self-contained JSON backup or return to LifeOS anytime.':'Your atlas and photos stay on this device. Export opens your system share/save dialog, where you can choose Google Drive. Import opens the system file picker, where you can browse Drive and select a backup.';
   const backBtn=storageMode==='lifeos'?'<a class="button" href="/">Back to LifeOS</a>':'';
-  views.data.innerHTML=`<div class="panel"><p class="eyebrow">Your data</p><h2>${heading}</h2><p>${desc}</p><div class="toolbar"><button id="export" class="primary">Export / save backup</button><label class="button file-label">Import from files / Drive<input id="import" type="file" accept="application/json,.json"></label>${backBtn}</div><p id="import-status" role="status"></p><p><b>${library.photos.length}</b> photos · <b>${library.detections.length}</b> detections · <b>${proposed}</b> awaiting confirmation</p><p class="muted" id="storage-quota-note">Atlas footprint: ${formatBytes(approxBytes)}</p>${renderDriveSection()}</div>`;
+  views.data.innerHTML=`<div class="panel"><p class="eyebrow">Your data</p><h2>${heading}</h2><p>${desc}</p><div class="toolbar"><button id="export" class="primary">Export / save backup</button><label class="button file-label">Import from files / Drive<input id="import" type="file" accept="application/json,.json"></label>${backBtn}</div><p id="import-status" role="status"></p><p><b>${library.photos.length}</b> photos · <b>${library.detections.length}</b> detections · <b>${proposed}</b> awaiting confirmation</p><p class="muted" id="storage-quota-note">Atlas footprint: ${formatBytes(approxBytes)}</p>${renderHandoffSection()}${renderDriveSection()}</div>`;
   if(navigator.storage?.estimate){
     navigator.storage.estimate().then(est=>{
       const note=views.data.querySelector('#storage-quota-note');
@@ -703,6 +849,7 @@ function renderData(){
   }
   views.data.querySelector('#export').addEventListener('click',shareOrDownloadArchive);
   views.data.querySelector('#import').addEventListener('change',async e=>{const file=e.target.files?.[0];if(!file)return;const status=views.data.querySelector('#import-status');try{library=await storage.importArchive(file);library=await storage.saveLibrary(library);renderData()}catch(error){status.textContent=error instanceof Error?error.message:'The archive could not be imported.';e.target.value=''}});
+  wireHandoffSection();
   wireDriveSection();
 }
 
@@ -749,6 +896,8 @@ window.cloudCatcher={
   configureVision:({endpoint}={})=>{if(typeof endpoint==='string'&&endpoint.trim())visionConfig.endpoint=endpoint.trim();return{...visionConfig}},
   openInCatchForEdit,
   importCloudPhotos,
+  exportAiSummary:(options={})=>buildAiSummary(library,options),
+  importProposals:importValidatedProposals,
   getDriveStatus:()=>driveSync?driveSync.getStatus():{status:'lifeos_managed',connected:false},
   connectDrive:async opts=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const st=await driveSync.connect(opts);if(activeView==='data')renderData();return st},
   backupToDrive:async()=>{if(!driveSync)throw new Error('Drive sync is only available in browser storage mode.');const res=await driveSync.backupNow(library);if(activeView==='data')renderData();return res},
