@@ -51,3 +51,20 @@ test('vision fallback keeps credentials server-side, enforces owner auth, and st
   assert.match(adapter,/verifyOwner\(req\)/);
   assert.match(auth,/auth_check_unavailable/);
 });
+
+test('read-only MCP contract and connector stay isolated, scoped, and free of write primitives',async()=>{
+  const contract=await readFile(new URL('../src/mcp-contract.js',import.meta.url),'utf8');
+  assert.doesNotMatch(contract,/\bfetch\s*\(/,'mcp-contract must be pure offline logic');
+  assert.doesNotMatch(contract,/from\s+['"]node:/,'mcp-contract must stay browser-compatible with zero Node built-ins');
+  assert.doesNotMatch(contract,/OPENAI_API_KEY|LIFEOS_OWNER_TOKEN|MCP_SCOPED_TOKENS_JSON/);
+  assert.match(contract,/assertNoSensitiveMarkers/);
+
+  const mcpAuth=await readFile(new URL('../server/mcp-auth.mjs',import.meta.url),'utf8');
+  const mcpConnector=await readFile(new URL('../server/mcp-connector.mjs',import.meta.url),'utf8');
+  for(const [label,src] of [['server/mcp-auth.mjs',mcpAuth],['server/mcp-connector.mjs',mcpConnector]]){
+    assert.doesNotMatch(src,/netlify\/blobs|writeFile|appendFile|\bunlink\b|\brm\s*\(/i,`${label} must stay strictly read-only`);
+    assert.match(src,/CLOUDS_READ_SCOPE/,`${label} must enforce clouds:read scope`);
+  }
+  assert.match(mcpConnector,/isReadOnlyTool/);
+  assert.match(mcpConnector,/isSymbolicLink/);
+});
