@@ -13,3 +13,7 @@ AI assistance remains possible through the local page:
 For direct local batch ingestion with reliable human review, `window.cloudCatcher.importCloudPhotos(...)` remains available. Originals must not be uploaded to Cloud Catcher's Netlify site.
 
 A future remote connector should target the user's chosen private provider, such as Google Drive, and still represent the same logical atlas. It requires authentication, explicit consent, quotas and conflict resolution before remote writes are enabled.
+
+## Slice 2: Read-Only Authenticated MCP Connector
+
+For authenticated private-host queries over the same canonical atlas, see [`docs/MCP_CONNECTOR.md`](MCP_CONNECTOR.md). The connector exposes exactly four `clouds:read`-scoped, read-only tools (`clouds.atlas_summary`, `clouds.list_needs_review`, `clouds.query_collection`, and `clouds.prepare_proposed_catch`) with explicit user identity, strict privacy redaction (zero Drive credentials or public photo URLs), and zero remote write tools. Manual confirmation inside Cloud Catcher remains the sole progress gate.

@@ -45,3 +45,7 @@ Each catch may supply `file`, `imageDataUrl`, or `imageRef`. Regions are normali
 ## Library ownership
 
 The portable library contains `format: "cloud-catcher"`, sessions, photos, detections and albums. Export produces a self-contained JSON archive (embedding data URLs when exported from LifeOS via `?embed_images=1`).
+
+## Read-only MCP connector (`#11` Slice 2)
+
+For private-host MCP integration with explicit user identity and `clouds:read` scope (zero remote writes, zero Drive credentials, zero public photo URLs), see [`docs/MCP_CONNECTOR.md`](MCP_CONNECTOR.md). The shared pure contract lives in `src/mcp-contract.js` and is executed by `server/mcp-connector.mjs` / `server/mcp-auth.mjs` at `POST /api/lifeos/cloud-mcp` (and authenticated discovery `GET /api/lifeos/cloud-mcp`).

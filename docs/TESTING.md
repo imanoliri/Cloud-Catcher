@@ -22,5 +22,6 @@ Playwright starts the freshly built static `dist` site with a Pixel 7 profile. R
 7. IndexedDB persistence and legacy `localStorage` migration.
 8. Data storage-footprint visibility, native share / download export, and legacy reference rejection.
 9. AI Local Handoff (`#11` Slice 1): metadata-only AI summary export (zero `imageRef`/tokens/URLs, normalized `0..1` rects, Drive/IndexedDB compatibility), strict proposal import validation (forced `status: "proposed"`, coordinate clamping, control-char stripping, invalid payload rejection), and mobile (`Pixel 7`) + desktop (`1280×800`) Data/Atlas UI handoff.
+10. Read-only authenticated MCP connector (`#11` Slice 2, `tests/mcp-connector.test.js`): fail-closed auth & `clouds:read` scope narrowing, query-token/CSRF rejection, HTTP verb & write-tool blocking with byte-for-byte atlas immutability, symlink rejection, adversarial privacy redaction + discarded photo filtering, query filtering/clamping, `prepare_proposed_catch` forced `proposed` & media-field rejection, and static/read-only repository guards.
 
 Node repository guards verify that the static build contains every browser asset and that deployment configuration remains 100% static with no Netlify Functions, Blobs, or unauthenticated remote writes.

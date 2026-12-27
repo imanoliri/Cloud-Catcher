@@ -8,16 +8,19 @@ export const MAX_PROPOSAL_DETECTIONS_PER_CATCH=25;
 export const MAX_TEXT_LENGTH=500;
 export const MAX_LOCATION_LENGTH=120;
 export const MAX_NAME_LENGTH=160;
+export const MIN_RECT_SPAN=0.01;
 const MAX_DIMENSION=20000;
 const MAX_POLYGON_POINTS=100;
 
 const CONTROL_CHARS_RE=/[\u0000-\u001F\u007F-\u009F]/g;
 const DATA_URL_TEXT_RE=/data:[a-z0-9.+-]+\/[a-z0-9.+-]+[^,\s]*,[^\s"']*/gi;
 const HTTP_URL_RE=/https?:\/\/[^\s"'<>]+/gi;
-const LEGACY_API_MEDIA_RE=/\/api\/(?:images|snippets)\/[^\s"'<>]*/gi;
+const LEGACY_API_MEDIA_RE=/\/api\/(?:images|snippets|clouds\/photos)\/[^\s"'<>]*/gi;
 const BEARER_RE=/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const TOKEN_RE=/\b(?:ya29\.[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}|gh[opsu]_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,})/g;
 const DRIVE_ID_RE=/\bgdrive-[A-Za-z0-9_-]+/gi;
+const KV_SECRET_RE=/\b(?:access_token|refresh_token|client_secret|api_key|secret)\s*[:=]\s*[^\s,;"']+/gi;
+const DRIVE_HOST_RE=/\bdrive\.google\.com[^\s"'<>]*/gi;
 const SAFE_IMAGE_DATA_URL_RE=/^data:image\/(?:jpeg|jpg|png|webp|svg\+xml)(?:;[a-z0-9.+-]+=[^;,]+)*(?:;base64)?,/i;
 
 const FORBIDDEN_SUMMARY_KEYS=new Set([
@@ -25,10 +28,18 @@ const FORBIDDEN_SUMMARY_KEYS=new Set([
   'snippetRef',
   'imageDataUrl',
   'accessToken',
+  'access_token',
   'refreshToken',
+  'refresh_token',
   'token',
   'tokenProvider',
   'clientId',
+  'client_id',
+  'authorization',
+  'cookie',
+  'apiKey',
+  'api_key',
+  'secret',
   'mediaFileId',
   'mediaHash',
   'folderId',
@@ -44,11 +55,15 @@ const SENSITIVE_VALUE_PATTERNS=[
   {label:'http(s) URL',re:/https?:\/\//i},
   {label:'/api/images/',re:/\/api\/images\//i},
   {label:'/api/snippets/',re:/\/api\/snippets\//i},
+  {label:'/api/clouds/photos/',re:/\/api\/clouds\/photos\//i},
   {label:'Bearer token',re:/\bBearer\s+[A-Za-z0-9._~+/=-]+/i},
   {label:'ya29 token',re:/\bya29\.[A-Za-z0-9._-]+/},
   {label:'sk- token',re:/\bsk-[A-Za-z0-9_-]{8,}/},
   {label:'gho_/ghp_ token',re:/\bgh[op]_[A-Za-z0-9_]{8,}/},
   {label:'gdrive- ID',re:/\bgdrive-[A-Za-z0-9_-]+/i},
+  {label:'drive.google.com',re:/drive\.google\.com/i},
+  {label:'refresh_token',re:/refresh_token/i},
+  {label:'access_token',re:/access_token/i},
 ];
 
 function isPlainObject(value){
@@ -81,10 +96,12 @@ export function redactSensitiveText(value,maxLength=MAX_TEXT_LENGTH){
   return cleaned
     .replace(DATA_URL_TEXT_RE,'[redacted]')
     .replace(HTTP_URL_RE,'[redacted]')
+    .replace(DRIVE_HOST_RE,'[redacted]')
     .replace(LEGACY_API_MEDIA_RE,'[redacted]')
     .replace(BEARER_RE,'[redacted]')
     .replace(TOKEN_RE,'[redacted]')
     .replace(DRIVE_ID_RE,'[redacted]')
+    .replace(KV_SECRET_RE,'[redacted]')
     .replace(/\s{2,}/g,' ')
     .trim()
     .slice(0,maxLength);
@@ -122,7 +139,7 @@ export function normalizeRegionToRect(region){
   return{type:'rect',x,y,width,height};
 }
 
-function cleanAlternatives(alternatives,primaryId){
+export function cleanAlternatives(alternatives,primaryId){
   if(!Array.isArray(alternatives))return[];
   const out=[];
   for(const raw of alternatives){
