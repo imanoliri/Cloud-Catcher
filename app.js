@@ -4,6 +4,8 @@ import {parseExifMetadata} from './src/exif.js';
 import {canonicalizeLibraryMedia,createDefaultStorageProvider,downloadBlob} from './src/storage.js';
 import {DRIVE_SCOPE,DriveSyncController,requestGoogleDriveToken} from './src/drive-sync.js';
 import {DEFAULT_VISION_ENDPOINT,fetchLifeOsVisionStatus,prepareVisionImage,requestCloudSuggestions} from './src/vision.js';
+import {classifySelectedCropOffline,proposeCloudsOffline} from './src/offline-classifier.js';
+import {isDuplicateDetection} from './src/region-proposer.js';
 import {buildAiSummary,buildAiSummaryBlob,validateProposalImportPayload} from './src/ai-handoff.js';
 
 const storage=createDefaultStorageProvider();
@@ -26,6 +28,7 @@ let definitionQuizAnswered=false;
 let handoffFeedback=null;
 let handoffDraft='';
 let atlasHandoffFeedback='';
+let driveAlbumDraft={name:'',selectedIds:null,pendingConfirm:false,feedback:'',isError:false,busy:false};
 
 const escapeHtml=(v='')=>String(v).replace(/[&<>'\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','\"':'&quot;'}[c]));
 const shuffle=a=>[...a].sort(()=>Math.random()-.5);
@@ -296,9 +299,46 @@ function renderLifeOsPanel(){
   </section>`;
 }
 
+function draftSourceLabel(source){
+  if(source==='offline-local')return 'Local offline proposal';
+  if(source==='manual-crop')return 'Manual crop';
+  return 'Editable proposal';
+}
+
+function renderOfflineCropResult(){
+  const res=pendingImage?.offlineCropResult;
+  if(!res)return '';
+  const isNoCloud=res.status==='no_cloud';
+  const isUncertain=res.status==='uncertain';
+  const cls=isNoCloud?'is-no-cloud':(isUncertain?'is-uncertain':'is-suggested');
+  const badge=isNoCloud?'No cloud':(isUncertain?'Not sure':'Offline suggestion');
+  const genusName=(!isNoCloud&&!isUncertain)?(getCloudType(res.cloudTypeId)?.name||res.cloudTypeId):'';
+  const confPct=res.confidence!=null?` · ${Math.round(res.confidence*100)}%`:'';
+  const alts=Array.isArray(res.alternatives)?res.alternatives:[];
+  const altHtml=alts.length
+    ?`<div class="review-alts"><span>Alternatives:</span> ${alts.map(a=>`<button type="button" class="pill-btn" data-offline-alt-genus="${escapeHtml(a)}">${escapeHtml(getCloudType(a)?.name||a)}</button>`).join('')}</div>`
+    :'';
+  const metaLine=`${Math.round(res.inferenceMs||0)} ms · ${res.runtime==='worker'?'Web Worker':'local fallback'} · zero upload`;
+  return `<div class="offline-result ${cls}" role="status">
+    <div class="offline-result-head"><span class="offline-badge ${cls}">${badge}</span>${genusName?`<strong>${escapeHtml(genusName)}${confPct}</strong>`:''}<span class="muted">${escapeHtml(metaLine)}</span></div>
+    ${res.rationale?`<p class="review-explanation">${escapeHtml(res.rationale)}</p>`:''}
+    ${altHtml}
+  </div>`;
+}
+
+function wireOfflineCropResult(){
+  views.catch.querySelectorAll('[data-offline-alt-genus]').forEach(btn=>btn.addEventListener('click',()=>{
+    const select=views.catch.querySelector('#det-type');
+    if(!select)return;
+    select.value=btn.dataset.offlineAltGenus;
+    select.dispatchEvent(new Event('change'));
+  }));
+}
+
 function renderDraftProposals(){
   const drafts=pendingImage?.draftProposals||[];
   if(!drafts.length)return '';
+  const readyCount=drafts.filter(d=>d.cloudTypeId&&d.cloudTypeId!=='unknown').length;
   const cards=drafts.map(d=>{
     const isUnknown=d.cloudTypeId==='unknown';
     const confPct=d.confidence==null?'':Math.round(d.confidence*100);
@@ -312,7 +352,7 @@ function renderDraftProposals(){
     const coordsLabel=`${Math.round(r.x*100)}%, ${Math.round(r.y*100)}% · ${Math.round(r.width*100)}%×${Math.round(r.height*100)}%`;
     return `<article class="review-card draft-proposal-card ${isUnknown?'is-unknown':''}" data-draft-id="${escapeHtml(d.id)}">
       <div class="review-body">
-        <p class="cloud-code">Editable proposal (not saved to Atlas or Drive) · ${escapeHtml(coordsLabel)}</p>
+        <p class="cloud-code">${escapeHtml(draftSourceLabel(d.source))} (not saved to Atlas or Drive) · ${escapeHtml(coordsLabel)}</p>
         ${unknownBadge}
         ${d.rationale?`<p class="review-explanation">${escapeHtml(d.rationale)}</p>`:''}
         ${altHtml}
@@ -331,7 +371,11 @@ function renderDraftProposals(){
   }).join('');
   return `<section id="lifeos-proposals" class="review-queue draft-proposals" aria-labelledby="draft-proposals-title">
     <h3 id="draft-proposals-title">Proposed catches (${drafts.length})</h3>
-    <p class="muted">Edit a proposal, redraw its box, or confirm it to save the single original photo once into your Atlas. Dismissing writes nothing.</p>
+    <p class="muted">Edit a proposal, drag/resize its box, or confirm to save the single original photo once into your Atlas. Dismissing writes nothing.</p>
+    <div class="toolbar draft-batch-bar">
+      <button id="confirm-all-drafts" type="button" class="primary" ${readyCount?'':'disabled'}>Confirm ready (${readyCount})</button>
+      <button id="clear-all-drafts" type="button">Clear proposals</button>
+    </div>
     <div class="review-list">${cards}</div>
   </section>`;
 }
@@ -345,12 +389,94 @@ function wireLifeOsPanelHandlers(){
   });
 }
 
+function syncConfirmAllDraftsButton(){
+  const btn=views.catch.querySelector('#confirm-all-drafts');
+  if(!btn)return;
+  const readyCount=(pendingImage?.draftProposals||[]).filter(d=>d.cloudTypeId&&d.cloudTypeId!=='unknown').length;
+  btn.disabled=!readyCount;
+  btn.textContent=`Confirm ready (${readyCount})`;
+}
+
+async function confirmAllReadyDrafts(){
+  if(!pendingImage)return;
+  const ready=(pendingImage.draftProposals||[]).filter(d=>d.cloudTypeId&&d.cloudTypeId!=='unknown');
+  if(!ready.length)return;
+  const feedback=views.catch.querySelector('#upload-feedback');
+  const location=views.catch.querySelector('#photo-location')?.value||pendingImage.gpsHint||'San Sebastián';
+  const previousLibrary=library;
+  const previousPhotoId=pendingImage.photoId;
+  const batchBtn=views.catch.querySelector('#confirm-all-drafts');
+  if(batchBtn){batchBtn.disabled=true;batchBtn.textContent='Saving…'}
+  try{
+    if(!pendingImage.photoId){
+      const photo=makePhoto({location,observedAt:pendingImage.observedAt||new Date().toISOString(),imageRef:pendingImage.dataUrl,originalName:pendingImage.file?.name||pendingImage.name||'cloud.jpg',width:pendingImage.width,height:pendingImage.height,source:'upload'});
+      library=addPhoto(library,photo);
+      pendingImage.photoId=photo.id;
+    }else if(location.trim()){
+      library=updatePhoto(library,pendingImage.photoId,{location});
+    }
+    const existing=library.detections.filter(d=>d.photoId===pendingImage.photoId&&d.status!=='rejected');
+    let savedCount=0;
+    let skippedDupes=0;
+    const confirmedIds=new Set();
+    for(const draft of ready){
+      if(isDuplicateDetection(draft.region,draft.cloudTypeId,existing)){
+        skippedDupes++;
+        confirmedIds.add(draft.id);
+        continue;
+      }
+      const det=makeDetection({
+        photoId:pendingImage.photoId,
+        cloudTypeId:draft.cloudTypeId,
+        confidence:draft.confidence,
+        region:draft.region,
+        notes:draft.notes||'',
+        status:'confirmed',
+        source:draft.source||'lifeos-vision',
+        explanation:draft.rationale||'',
+        alternatives:draft.alternatives||[],
+        visionRequestId:draft.visionRequestId||'',
+      });
+      library=addDetection(library,det);
+      existing.push(det);
+      confirmedIds.add(draft.id);
+      savedCount++;
+    }
+    await storage.saveLibrary(library);
+    void maybeAutoSyncDrive();
+    pendingImage.draftProposals=(pendingImage.draftProposals||[]).filter(d=>!confirmedIds.has(d.id));
+    if(confirmedIds.has(editingDraftProposalId))editingDraftProposalId=null;
+    syncPreviewDetections();
+    refreshLifeOsCatchSections();
+    if(feedback){
+      const dupNote=skippedDupes?` (${skippedDupes} duplicate${skippedDupes===1?'':'s'} skipped)`:'';
+      feedback.innerHTML=`<div class="feedback"><strong>Confirmed ${savedCount} cloud${savedCount===1?'':'s'}!</strong> Stored under one original photo in your Atlas${escapeHtml(dupNote)}. <div class="toolbar"><button id="open-atlas-after-confirm" class="primary" type="button">Open Atlas</button></div></div>`;
+      feedback.querySelector('#open-atlas-after-confirm')?.addEventListener('click',()=>showView('atlas'));
+    }
+  }catch(error){
+    library=previousLibrary;
+    pendingImage.photoId=previousPhotoId;
+    refreshLifeOsCatchSections();
+    if(feedback)feedback.innerHTML=`<div class="feedback error"><strong>Could not confirm proposals.</strong> ${escapeHtml(error instanceof Error?error.message:'Please try again.')}</div>`;
+  }
+}
+
 function wireDraftProposalHandlers(){
+  views.catch.querySelector('#confirm-all-drafts')?.addEventListener('click',confirmAllReadyDrafts);
+  views.catch.querySelector('#clear-all-drafts')?.addEventListener('click',()=>{
+    if(!pendingImage)return;
+    pendingImage.draftProposals=[];
+    editingDraftProposalId=null;
+    syncPreviewDetections();
+    refreshLifeOsCatchSections();
+    const feedback=views.catch.querySelector('#upload-feedback');
+    if(feedback)feedback.innerHTML='<div class="feedback">Cleared proposed catches. Nothing was written to your Atlas or Drive.</div>';
+  });
   views.catch.querySelectorAll('.draft-proposal-card').forEach(card=>{
     const id=card.dataset.draftId;
     const select=card.querySelector('.draft-type');
     const confirmBtn=card.querySelector('[data-draft-action="confirm"]');
-    const syncConfirmDisabled=()=>{if(confirmBtn)confirmBtn.disabled=!select?.value};
+    const syncConfirmDisabled=()=>{if(confirmBtn)confirmBtn.disabled=!select?.value;syncConfirmAllDraftsButton()};
     select?.addEventListener('change',()=>{
       const item=pendingImage?.draftProposals?.find(d=>d.id===id);
       if(item)item.cloudTypeId=select.value||'unknown';
@@ -414,7 +540,7 @@ function wireDraftProposalHandlers(){
           region:draft.region,
           notes,
           status:'confirmed',
-          source:'lifeos-vision',
+          source:draft.source||'lifeos-vision',
           explanation:draft.rationale||'',
           alternatives:draft.alternatives||[],
           visionRequestId:draft.visionRequestId||'',
@@ -459,6 +585,16 @@ function refreshLifeOsCatchSections(){
     askBtn.disabled=Boolean(pendingImage.visionBusy);
     askBtn.textContent=pendingImage.visionBusy?'Asking LifeOS…':'Ask LifeOS';
   }
+  const findOfflineBtn=views.catch.querySelector('#find-clouds-offline');
+  if(findOfflineBtn&&pendingImage){
+    findOfflineBtn.disabled=Boolean(pendingImage.offlineBusy||pendingImage.localAutoCropEnabled===false);
+    findOfflineBtn.textContent=pendingImage.offlineBusy?'Finding clouds…':'Find clouds (Offline)';
+  }
+  const offlineHost=views.catch.querySelector('#offline-crop-result');
+  if(offlineHost){
+    offlineHost.innerHTML=renderOfflineCropResult();
+    wireOfflineCropResult();
+  }
 }
 
 function renderCatch(){
@@ -467,16 +603,21 @@ function renderCatch(){
   const editingDraft=editingDraftProposalId?(pendingImage?.draftProposals||[]).find(d=>d.id===editingDraftProposalId):null;
   const activeEdit=editingDet||editingDraft;
   const editNotice=editingDet
-    ?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(editingDet.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId))} (${escapeHtml(editingDet.status)}). Drag a new box on the photo or adjust fields, then save. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`
-    :(editingDraft?`<div class="feedback"><strong>Editing proposed region:</strong> ${escapeHtml(editingDraft.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDraft.cloudTypeId)?.name||editingDraft.cloudTypeId))} (draft). Drag a new box on the photo or adjust fields, then save to confirm to your Atlas. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'');
+    ?`<div class="feedback"><strong>Editing region:</strong> ${escapeHtml(editingDet.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDet.cloudTypeId)?.name||editingDet.cloudTypeId))} (${escapeHtml(editingDet.status)}). Drag inside to move, corners to resize, or drag elsewhere to redraw. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`
+    :(editingDraft?`<div class="feedback"><strong>Editing proposed region:</strong> ${escapeHtml(editingDraft.cloudTypeId==='unknown'?'Unknown cloud':(getCloudType(editingDraft.cloudTypeId)?.name||editingDraft.cloudTypeId))} (draft). Drag inside to move, corners to resize, or drag elsewhere to redraw. <button id="cancel-edit-region" type="button">Cancel edit</button></div>`:'');
   const exifNote=pendingImage?.exifSummary?`<p class="muted exif-hint">${escapeHtml(pendingImage.exifSummary)}</p>`:'';
+  const findOfflineBtn=pendingImage?`<button id="find-clouds-offline" type="button" ${pendingImage.offlineBusy?'disabled':''}>${pendingImage.offlineBusy?'Finding clouds…':'Find clouds (Offline)'}</button>`:'';
   const askBtn=pendingImage?`<button id="ask-lifeos" type="button" ${pendingImage.visionBusy?'disabled':''}>${pendingImage.visionBusy?'Asking LifeOS…':'Ask LifeOS'}</button>`:'';
-  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo with your camera or choose an existing photo, drag over one cloud region, classify it, and save it manually — free and local. LifeOS owners can also tap <strong>Ask LifeOS</strong> for explicit, separately billed proposals. Tap an existing overlay box on the photo to refine its region.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label>${askBtn}</div><div id="lifeos-panel-host">${renderLifeOsPanel()}</div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||editingDraftProposalId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(activeEdit):''}</div></div><div id="lifeos-proposals-host">${renderDraftProposals()}</div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
+  views.catch.innerHTML=`<div class="panel"><p class="eyebrow">Real sky</p><h2>Catch clouds from a photo</h2><p>Take a photo or choose one, drag over a cloud region, classify locally with <strong>Classify crop (Offline)</strong> or save manually — free and on-device. Use <strong>Find clouds (Offline)</strong> to propose multiple regions in one photo. LifeOS owners can also tap <strong>Ask LifeOS</strong> for separately billed suggestions.</p><div class="toolbar catch-upload-bar"><label class="button primary file-label">Take photo<input id="photo-camera" type="file" accept="image/*" capture="environment"></label><label class="button file-label">Choose photo<input id="photo-file" type="file" accept="image/*"></label>${findOfflineBtn}${askBtn}</div><div id="lifeos-panel-host">${renderLifeOsPanel()}</div>${editNotice}<div class="upload-grid"><div>${exifNote}<div id="photo-preview">${pendingImage?`<img class="photo-preview" src="${escapeHtml(pendingImage.dataUrl)}" alt="Uploaded cloud photo" decoding="async" data-existing-detections="${existingJson}" data-editing-id="${escapeHtml(editingDetectionId||editingDraftProposalId||'')}">`:'<p class="muted">No photo selected.</p>'}</div></div><div>${pendingImage?detectionForm(activeEdit):''}</div></div><div id="lifeos-proposals-host">${renderDraftProposals()}</div><div id="upload-feedback" role="status" aria-live="polite"></div></div>`;
   views.catch.querySelector('#photo-camera')?.addEventListener('change',loadPhoto);
   views.catch.querySelector('#photo-file')?.addEventListener('change',loadPhoto);
+  views.catch.querySelector('#find-clouds-offline')?.addEventListener('click',runFindCloudsOffline);
   views.catch.querySelector('#ask-lifeos')?.addEventListener('click',openAskLifeOs);
+  views.catch.querySelector('#classify-crop-offline')?.addEventListener('click',runClassifyCropOffline);
+  views.catch.querySelector('#queue-crop-btn')?.addEventListener('click',queueCurrentCropAsDraft);
   views.catch.querySelector('#save-detection')?.addEventListener('click',saveRealDetection);
   views.catch.querySelector('#cancel-edit-region')?.addEventListener('click',()=>{editingDetectionId=null;editingDraftProposalId=null;renderCatch()});
+  wireOfflineCropResult();
   wireLifeOsPanelHandlers();
   wireDraftProposalHandlers();
 }
@@ -488,8 +629,9 @@ function detectionForm(editingDet=null){
   const conf=editingDet?.confidence!=null?Math.round(editingDet.confidence*100):90;
   const r=editingDet?regionBounds(editingDet.region):{x:0,y:0,width:0,height:0};
   const pctVal=n=>Math.round((Number(n)||0)*1000)/10;
+  const hasBox=r.width>0&&r.height>0;
   const btnText=editingDet?'Update region':'Select a cloud region first';
-  return `<label>Location<br><input id="photo-location" type="text" value="${escapeHtml(loc)}"></label><label>Cloud type<br><select id="det-type"><option value="" ${selectedType?'':'selected'}>Choose cloud type</option>${LEVEL_ONE.map(c=>`<option value="${c.id}" ${selectedType===c.id?'selected':''}>${c.name}</option>`).join('')}</select></label><label>Confidence (0–100%)<br><input id="det-confidence" type="number" min="0" max="100" value="${conf}"></label><label>Notes<br><input id="det-notes" type="text" value="${escapeHtml(editingDet?.notes||'')}" placeholder="Sky context or altitude notes"></label><fieldset><legend>Crop region (% of photo)</legend><div class="region-grid"><label>Left<input id="det-x" type="number" min="0" max="100" value="${pctVal(r.x)}"></label><label>Top<input id="det-y" type="number" min="0" max="100" value="${pctVal(r.y)}"></label><label>Width<input id="det-w" type="number" min="0" max="100" value="${pctVal(r.width)}"></label><label>Height<input id="det-h" type="number" min="0" max="100" value="${pctVal(r.height)}"></label></div></fieldset><div class="toolbar"><button id="save-detection" class="primary">${btnText}</button></div><p class="muted">After saving, drag another region on this same image to add another cloud.</p>`;
+  return `<label>Location<br><input id="photo-location" type="text" value="${escapeHtml(loc)}"></label><div class="toolbar offline-crop-actions"><button id="classify-crop-offline" type="button" ${hasBox?'':'disabled'}>Classify crop (Offline)</button></div><div id="offline-crop-result" aria-live="polite">${renderOfflineCropResult()}</div><label>Cloud type<br><select id="det-type"><option value="" ${selectedType?'':'selected'}>Choose cloud type</option>${LEVEL_ONE.map(c=>`<option value="${c.id}" ${selectedType===c.id?'selected':''}>${c.name}</option>`).join('')}</select></label><label>Confidence (0–100%)<br><input id="det-confidence" type="number" min="0" max="100" value="${conf}"></label><label>Notes<br><input id="det-notes" type="text" value="${escapeHtml(editingDet?.notes||'')}" placeholder="Sky context or altitude notes"></label><fieldset><legend>Crop region (% of photo)</legend><div class="region-grid"><label>Left<input id="det-x" type="number" min="0" max="100" value="${pctVal(r.x)}"></label><label>Top<input id="det-y" type="number" min="0" max="100" value="${pctVal(r.y)}"></label><label>Width<input id="det-w" type="number" min="0" max="100" value="${pctVal(r.width)}"></label><label>Height<input id="det-h" type="number" min="0" max="100" value="${pctVal(r.height)}"></label></div></fieldset><div class="toolbar"><button id="save-detection" class="primary">${btnText}</button><button id="queue-crop-btn" type="button" ${hasBox?'':'disabled'}>Add to multi-cloud list</button></div><p class="muted">After saving, drag another region on this same image to add another cloud.</p>`;
 }
 
 async function loadPhoto(e){
@@ -502,8 +644,141 @@ async function loadPhoto(e){
   if(exif.gps)exifParts.push(`GPS ${exif.gps.lat}, ${exif.gps.lon}`);
   editingDetectionId=null;
   editingDraftProposalId=null;
-  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),orientation:exif.orientation||1,gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · '),visionBusy:false,lastPreparedVision:null,lifeosPanel:null,draftProposals:[]};
+  pendingImage={file,name:file.name||'cloud.jpg',dataUrl,...size,photoId:null,observedAt:exif.observedAt||new Date().toISOString(),orientation:exif.orientation||1,gpsHint:exif.gps?`${exif.gps.lat}, ${exif.gps.lon}`:'',exifSummary:exifParts.join(' · '),visionBusy:false,offlineBusy:false,offlineCropResult:null,localAutoCropEnabled:true,lastPreparedVision:null,lifeosPanel:null,draftProposals:[]};
   renderCatch();
+}
+
+function readCurrentRegionFromForm(){
+  const pct=id=>Math.max(0,Math.min(100,Number(views.catch.querySelector(id)?.value||0)))/100;
+  const region={type:'rect',x:pct('#det-x'),y:pct('#det-y'),width:pct('#det-w'),height:pct('#det-h')};
+  if(region.width<0.025||region.height<0.025)return null;
+  return region;
+}
+
+async function runClassifyCropOffline(){
+  if(!pendingImage||pendingImage.offlineBusy)return;
+  const region=readCurrentRegionFromForm();
+  const feedback=views.catch.querySelector('#upload-feedback');
+  if(!region){
+    if(feedback)feedback.innerHTML='<div class="feedback">Drag a box over a cloud first, then tap <strong>Classify crop (Offline)</strong>.</div>';
+    return;
+  }
+  const current=pendingImage;
+  current.offlineBusy=true;
+  const btn=views.catch.querySelector('#classify-crop-offline');
+  if(btn){btn.disabled=true;btn.textContent='Classifying…'}
+  try{
+    const result=await classifySelectedCropOffline(current.dataUrl,region,{orientation:current.orientation||1});
+    if(pendingImage!==current)return;
+    current.offlineCropResult=result;
+    const select=views.catch.querySelector('#det-type');
+    const confInput=views.catch.querySelector('#det-confidence');
+    if(result.status==='suggested'&&select){
+      select.value=result.cloudTypeId;
+      if(confInput&&result.confidence!=null)confInput.value=String(Math.round(result.confidence*100));
+      select.dispatchEvent(new Event('change'));
+    }else if(select&&!editingDetectionId&&!editingDraftProposalId){
+      select.value='';
+      select.dispatchEvent(new Event('change'));
+    }
+    refreshLifeOsCatchSections();
+  }catch(error){
+    if(feedback)feedback.innerHTML=`<div class="feedback error"><strong>Offline check unavailable.</strong> ${escapeHtml(error instanceof Error?error.message:'Manual classification still works.')}</div>`;
+  }finally{
+    current.offlineBusy=false;
+    if(btn){btn.disabled=!readCurrentRegionFromForm();btn.textContent='Classify crop (Offline)'}
+  }
+}
+
+async function runFindCloudsOffline(){
+  if(!pendingImage||pendingImage.offlineBusy)return;
+  const current=pendingImage;
+  const feedback=views.catch.querySelector('#upload-feedback');
+  current.offlineBusy=true;
+  refreshLifeOsCatchSections();
+  try{
+    const result=await proposeCloudsOffline(current.dataUrl,{orientation:current.orientation||1});
+    if(pendingImage!==current)return;
+    if(!result.proposals?.length){
+      if(feedback)feedback.innerHTML=`<div class="feedback"><strong>${escapeHtml(result.skySummary||'No distinct clouds found locally.')}</strong> Drag a crop manually if you spot one. Zero network requests were made.</div>`;
+      return;
+    }
+    current.draftProposals=current.draftProposals||[];
+    const savedOnPhoto=current.photoId?library.detections.filter(d=>d.photoId===current.photoId&&d.status!=='rejected'):[];
+    let addedCount=0;
+    let skippedDupes=0;
+    for(const prop of result.proposals){
+      const existingAll=[...savedOnPhoto,...current.draftProposals];
+      if(isDuplicateDetection(prop.region,prop.cloudTypeId,existingAll)){
+        skippedDupes++;
+        continue;
+      }
+      current.draftProposals.push({
+        id:`draft-${draftProposalSeq++}`,
+        cloudTypeId:prop.cloudTypeId,
+        confidence:prop.confidence,
+        region:prop.region,
+        alternatives:prop.alternatives||[],
+        rationale:prop.rationale||'',
+        notes:'',
+        source:'offline-local',
+      });
+      addedCount++;
+    }
+    syncPreviewDetections();
+    const dupNote=skippedDupes?` (${skippedDupes} duplicate${skippedDupes===1?'':'s'} skipped)`:'';
+    if(feedback){
+      feedback.innerHTML=`<div class="feedback"><strong>${addedCount} offline proposal${addedCount===1?'':'s'}${escapeHtml(dupNote)}:</strong> ${escapeHtml(result.skySummary)} (${Math.round(result.inferenceMs||0)} ms · zero upload). Review boxes below — nothing saved to Atlas yet.</div>`;
+    }
+  }catch(error){
+    if(feedback)feedback.innerHTML=`<div class="feedback error"><strong>Local detection failed.</strong> ${escapeHtml(error instanceof Error?error.message:'Drag clouds manually instead.')}</div>`;
+  }finally{
+    current.offlineBusy=false;
+    if(pendingImage===current)refreshLifeOsCatchSections();
+  }
+}
+
+function queueCurrentCropAsDraft(){
+  if(!pendingImage)return;
+  const region=readCurrentRegionFromForm();
+  const feedback=views.catch.querySelector('#upload-feedback');
+  if(!region){
+    if(feedback)feedback.innerHTML='<div class="feedback">Drag a box over a cloud first before adding it to the multi-cloud list.</div>';
+    return;
+  }
+  const selectVal=views.catch.querySelector('#det-type')?.value||'';
+  const confInput=views.catch.querySelector('#det-confidence')?.value;
+  const notes=views.catch.querySelector('#det-notes')?.value||'';
+  const offlineRes=pendingImage.offlineCropResult;
+  const cloudTypeId=selectVal||(offlineRes?.status==='suggested'?offlineRes.cloudTypeId:'unknown');
+  const confidence=confInput===''||confInput==null?(offlineRes?.confidence??0.8):Math.max(0,Math.min(100,Number(confInput)))/100;
+
+  pendingImage.draftProposals=pendingImage.draftProposals||[];
+  const savedOnPhoto=pendingImage.photoId?library.detections.filter(d=>d.photoId===pendingImage.photoId&&d.status!=='rejected'):[];
+  if(isDuplicateDetection(region,cloudTypeId,[...savedOnPhoto,...pendingImage.draftProposals])){
+    if(feedback)feedback.innerHTML='<div class="feedback">A very similar box already exists on this photo — adjust or select the existing box to refine it.</div>';
+    return;
+  }
+
+  pendingImage.draftProposals.push({
+    id:`draft-${draftProposalSeq++}`,
+    cloudTypeId,
+    confidence,
+    region,
+    alternatives:offlineRes?.alternatives||[],
+    rationale:offlineRes?.rationale||'',
+    notes,
+    source:offlineRes?.status==='suggested'?'offline-local':'manual-crop',
+  });
+  pendingImage.offlineCropResult=null;
+  editingDraftProposalId=null;
+  editingDetectionId=null;
+  if(views.catch.querySelector('#det-type'))views.catch.querySelector('#det-type').value='';
+  if(views.catch.querySelector('#det-notes'))views.catch.querySelector('#det-notes').value='';
+  window.dispatchEvent(new CustomEvent('cloud-catcher-clear-selection',{detail:{message:'Added to multi-cloud list. Drag over another cloud or confirm ready proposals below.'}}));
+  syncPreviewDetections();
+  refreshLifeOsCatchSections();
+  if(feedback)feedback.innerHTML=`<div class="feedback">Added to multi-cloud list (${pendingImage.draftProposals.length} pending). Nothing saved to Atlas yet.</div>`;
 }
 
 async function openAskLifeOs(){
@@ -636,14 +911,16 @@ async function saveRealDetection(){
       feedback.innerHTML=`<div class="feedback"><strong>Updated!</strong> ${getCloudType(cloudTypeId).name} region updated and confirmed.</div>`;
     }else if(wasEditingDraftId){
       const draft=(pendingImage.draftProposals||[]).find(d=>d.id===wasEditingDraftId);
-      const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:'lifeos-vision',explanation:draft?.rationale||'',alternatives:draft?.alternatives||[],visionRequestId:draft?.visionRequestId||''});
+      const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:draft?.source||'lifeos-vision',explanation:draft?.rationale||'',alternatives:draft?.alternatives||[],visionRequestId:draft?.visionRequestId||''});
       library=addDetection(library,detection);
       pendingImage.draftProposals=(pendingImage.draftProposals||[]).filter(d=>d.id!==wasEditingDraftId);
       editingDraftProposalId=null;
       feedback.innerHTML=`<div class="feedback"><strong>Confirmed!</strong> ${getCloudType(detection.cloudTypeId).name} region saved to your Atlas.</div>`;
     }else{
-      const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:'manual-upload'});
+      const detSource=pendingImage?.offlineCropResult?.status==='suggested'?'offline-local':'manual-upload';
+      const detection=makeDetection({photoId:pendingImage.photoId,cloudTypeId,confidence,region,notes,status:'confirmed',source:detSource,explanation:pendingImage?.offlineCropResult?.rationale||'',alternatives:pendingImage?.offlineCropResult?.alternatives||[]});
       library=addDetection(library,detection);
+      pendingImage.offlineCropResult=null;
       feedback.innerHTML=`<div class="feedback"><strong>Caught!</strong> ${getCloudType(detection.cloudTypeId).name} added. Drag another region on this photo to add another cloud.</div>`;
     }
     window.dispatchEvent(new CustomEvent('cloud-catcher-saved'));
@@ -669,6 +946,31 @@ views.catch.addEventListener('cloud-catcher-select-detection',event=>{
     editingDetectionId=detId;
   }
   renderCatch();
+});
+
+views.catch.addEventListener('cloud-catcher-region-changed',event=>{
+  const detId=event.detail?.detectionId||'';
+  const region=event.detail?.region;
+  if(!detId||!region||!pendingImage)return;
+  const draft=(pendingImage.draftProposals||[]).find(d=>d.id===detId);
+  if(draft){
+    draft.region=region;
+    syncPreviewDetections();
+    refreshLifeOsCatchSections();
+  }
+});
+
+window.addEventListener('cloud-catcher-selection-changed',event=>{
+  const valid=Boolean(event?.detail?.valid);
+  const classifyBtn=views.catch.querySelector('#classify-crop-offline');
+  const queueBtn=views.catch.querySelector('#queue-crop-btn');
+  if(classifyBtn&&!pendingImage?.offlineBusy)classifyBtn.disabled=!valid;
+  if(queueBtn)queueBtn.disabled=!valid;
+  if(!valid&&pendingImage?.offlineCropResult){
+    pendingImage.offlineCropResult=null;
+    const offlineHost=views.catch.querySelector('#offline-crop-result');
+    if(offlineHost)offlineHost.innerHTML='';
+  }
 });
 
 function renderReviewQueue(){
@@ -839,6 +1141,42 @@ function driveStatusLabel(status){
   return labels[status]||status;
 }
 
+function renderDriveAlbumSection(){
+  const confirmed=(library?.detections||[]).filter(d=>d.status==='confirmed');
+  const photosById=new Map((library?.photos||[]).map(p=>[p.id,p]));
+  const selectedSet=driveAlbumDraft.selectedIds
+    ?new Set(driveAlbumDraft.selectedIds)
+    :new Set(confirmed.slice(0,20).map(d=>d.id));
+  const selectedDets=confirmed.filter(d=>selectedSet.has(d.id));
+  const uniquePhotos=new Set(selectedDets.map(d=>d.photoId)).size;
+  const feedbackHtml=driveAlbumDraft.feedback
+    ?`<div class="feedback ${driveAlbumDraft.isError?'error':''}">${escapeHtml(driveAlbumDraft.feedback)}</div>`
+    :'';
+  const listHtml=confirmed.length
+    ?`<div class="drive-album-list">${confirmed.map(d=>{
+        const p=photosById.get(d.photoId);
+        const name=getCloudType(d.cloudTypeId)?.name||d.cloudTypeId;
+        const checked=selectedSet.has(d.id);
+        return `<label class="drive-album-item"><input type="checkbox" class="drive-album-check" value="${escapeHtml(d.id)}" ${checked?'checked':''}><span><strong>${escapeHtml(name)}</strong> · ${escapeHtml(p?.location||'Unknown')} · ${escapeHtml((p?.observedAt||'').slice(0,10))}</span></label>`;
+      }).join('')}</div>`
+    :'<p class="muted">Confirm at least one cloud catch in your Atlas before creating a Drive album.</p>';
+  const confirmBox=driveAlbumDraft.pendingConfirm
+    ?`<div id="drive-album-confirm-box" class="drive-warning"><strong>Ready to export "${escapeHtml(driveAlbumDraft.name.trim())}"?</strong> This copies <b>${selectedDets.length}</b> confirmed catch${selectedDets.length===1?'':'es'} (${uniquePhotos} unique original photo${uniquePhotos===1?'':'s'}) plus <code>cloud-catcher-album.json</code> into a named subfolder inside your private Atlas folder. Your canonical atlas is not modified.<div class="toolbar"><button id="drive-create-album-confirm" type="button" class="primary" ${driveAlbumDraft.busy?'disabled':''}>${driveAlbumDraft.busy?'Exporting…':'Confirm & create Drive album'}</button><button id="drive-create-album-cancel" type="button">Cancel</button></div></div>`
+    :'';
+  return `<section id="drive-album-export" class="drive-album-panel" aria-labelledby="drive-album-title">
+    <p class="eyebrow">Optional album export</p>
+    <h4 id="drive-album-title">Create Drive album</h4>
+    <p class="muted">Export selected confirmed catches into a named subfolder inside your private Drive Atlas folder. No background account-wide photo scan, no public links, and no changes to your canonical atlas.</p>
+    <label>Album name<input id="drive-album-name" type="text" maxlength="80" value="${escapeHtml(driveAlbumDraft.name)}" placeholder="e.g. San Sebastián Spring Clouds"></label>
+    ${listHtml}
+    <div class="toolbar">
+      <button id="drive-create-album-btn" type="button" ${confirmed.length?'':'disabled'}>Create Drive album</button>
+    </div>
+    ${confirmBox}
+    <div id="drive-album-feedback" role="status" aria-live="polite">${feedbackHtml}</div>
+  </section>`;
+}
+
 function renderDriveSection(){
   if(storageMode==='lifeos'){
     return `<section class="drive-panel" aria-labelledby="drive-title"><p class="eyebrow">Google Drive</p><h3 id="drive-title">Managed via LifeOS tailnet</h3><p class="muted">Drive folder sync is available in standalone browser mode. Your atlas currently uses your private LifeOS server as its single sync target so there are never two competing copies.</p></section>`;
@@ -884,7 +1222,7 @@ function renderDriveSection(){
   if(!st.connected){
     return `<section class="drive-panel" aria-labelledby="drive-title">
       <div class="drive-head"><div><p class="eyebrow">Optional backup & sync</p><h3 id="drive-title">Private Google Drive folder</h3></div>${badge}</div>
-      <p class="muted">Local-only by default. Connect a private visible Google Drive folder using least-privilege <code>drive.file</code> consent (${escapeHtml(DRIVE_SCOPE)}). Originals upload once as immutable files alongside a small manifest JSON. Export/Import always remains available without OAuth.</p>
+      <p class="muted">Local-only by default. <strong>One private Drive-backed atlas is supported per connected folder.</strong> Connect a private visible Google Drive folder using least-privilege <code>drive.file</code> consent (${escapeHtml(DRIVE_SCOPE)}). Originals upload once as immutable files alongside a small manifest JSON. Export/Import always remains available without OAuth.</p>
       <div class="drive-connect-grid">
         <label>Google OAuth Client ID<input id="drive-client-id" type="text" value="${escapeHtml(st.clientId||'')}" placeholder="Optional — required for browser OAuth"></label>
         <label>Existing Drive Folder ID<input id="drive-folder-id" type="text" placeholder="Leave blank to create 'Cloud Catcher Atlas'"></label>
@@ -899,7 +1237,7 @@ function renderDriveSection(){
 
   const syncLine=st.lastSyncedAt?`Last synced ${escapeHtml(st.lastSyncedAt.slice(0,19).replace('T',' '))} UTC`:'Not synced yet';
   return `<section class="drive-panel" aria-labelledby="drive-title">
-    <div class="drive-head"><div><p class="eyebrow">Optional backup & sync</p><h3 id="drive-title">${escapeHtml(st.folderName||'Cloud Catcher Atlas')}</h3><p class="muted">Folder ID: <code>${escapeHtml(st.folderId||'')}</code> · ${syncLine}</p></div>${badge}</div>
+    <div class="drive-head"><div><p class="eyebrow">Optional backup & sync</p><h3 id="drive-title">${escapeHtml(st.folderName||'Cloud Catcher Atlas')}</h3><p class="muted">One private Drive-backed atlas is supported per connected folder · Folder ID: <code>${escapeHtml(st.folderId||'')}</code> · ${syncLine}</p></div>${badge}</div>
     ${meteredNotice}
     ${metricsHtml}
     <div class="toolbar">
@@ -913,6 +1251,7 @@ function renderDriveSection(){
     <div id="drive-feedback" role="status" aria-live="polite"></div>
     ${errNotice}
     ${conflictsHtml}
+    ${renderDriveAlbumSection()}
   </section>`;
 }
 
@@ -977,6 +1316,67 @@ function wireDriveSection(){
       await storage.saveLibrary(library);
       renderData();
     }));
+  });
+  views.data.querySelector('#drive-album-name')?.addEventListener('input',e=>{
+    driveAlbumDraft.name=e.target.value;
+  });
+  views.data.querySelectorAll('.drive-album-check').forEach(cb=>cb.addEventListener('change',()=>{
+    const checked=[...views.data.querySelectorAll('.drive-album-check:checked')].map(el=>el.value);
+    driveAlbumDraft.selectedIds=checked;
+    driveAlbumDraft.pendingConfirm=false;
+  }));
+  views.data.querySelector('#drive-create-album-btn')?.addEventListener('click',()=>{
+    const name=(views.data.querySelector('#drive-album-name')?.value||'').trim();
+    const checked=[...views.data.querySelectorAll('.drive-album-check:checked')].map(el=>el.value);
+    driveAlbumDraft.name=name;
+    driveAlbumDraft.selectedIds=checked;
+    if(!name){
+      driveAlbumDraft.feedback='Enter an album name first.';
+      driveAlbumDraft.isError=true;
+      driveAlbumDraft.pendingConfirm=false;
+      renderData();
+      return;
+    }
+    if(!checked.length){
+      driveAlbumDraft.feedback='Select at least one confirmed catch.';
+      driveAlbumDraft.isError=true;
+      driveAlbumDraft.pendingConfirm=false;
+      renderData();
+      return;
+    }
+    driveAlbumDraft.feedback='';
+    driveAlbumDraft.isError=false;
+    driveAlbumDraft.pendingConfirm=true;
+    renderData();
+  });
+  views.data.querySelector('#drive-create-album-cancel')?.addEventListener('click',()=>{
+    driveAlbumDraft.pendingConfirm=false;
+    renderData();
+  });
+  views.data.querySelector('#drive-create-album-confirm')?.addEventListener('click',async()=>{
+    driveAlbumDraft.busy=true;
+    renderData();
+    try{
+      const res=await driveSync.createDriveAlbum(library,{
+        albumName:driveAlbumDraft.name,
+        detectionIds:driveAlbumDraft.selectedIds||[],
+        confirmed:true,
+      });
+      driveAlbumDraft={
+        name:'',
+        selectedIds:null,
+        pendingConfirm:false,
+        feedback:`Created Drive album "${res.albumName}" (${res.detectionCount} catch${res.detectionCount===1?'':'es'}, ${res.photoCount} unique photo${res.photoCount===1?'':'s'} copied). Your canonical atlas was unchanged.`,
+        isError:false,
+        busy:false,
+      };
+    }catch(error){
+      driveAlbumDraft.busy=false;
+      driveAlbumDraft.pendingConfirm=false;
+      driveAlbumDraft.isError=true;
+      driveAlbumDraft.feedback=error instanceof Error?error.message:'Could not create Drive album.';
+    }
+    renderData();
   });
 }
 
@@ -1143,6 +1543,25 @@ window.cloudCatcher={
   getStorageMode:()=>storageMode,
   configureVision:({endpoint}={})=>{if(typeof endpoint==='string'&&endpoint.trim())visionConfig.endpoint=endpoint.trim();return{...visionConfig}},
   getLifeOsVisionStatus:()=>fetchLifeOsVisionStatus({endpoint:visionConfig.endpoint}),
+  classifyCropOffline:async(arg={})=>{
+    if(arg?.imageDataUrl){
+      return classifySelectedCropOffline(arg.imageDataUrl,arg.region||{type:'rect',x:0,y:0,width:1,height:1},{orientation:arg.orientation||1});
+    }
+    if(!pendingImage?.dataUrl)throw new Error('Load a photo in Catch first.');
+    const region=arg?.type==='rect'?arg:(readCurrentRegionFromForm()||{type:'rect',x:0,y:0,width:1,height:1});
+    return classifySelectedCropOffline(pendingImage.dataUrl,region,{orientation:pendingImage.orientation||1});
+  },
+  findCloudsOffline:async(arg={})=>{
+    if(arg?.imageDataUrl){
+      return proposeCloudsOffline(arg.imageDataUrl,{orientation:arg.orientation||1});
+    }
+    if(!pendingImage?.dataUrl)throw new Error('Load a photo in Catch first.');
+    return proposeCloudsOffline(pendingImage.dataUrl,{orientation:pendingImage.orientation||1});
+  },
+  createDriveAlbum:async({albumName,detectionIds,confirmed=true}={})=>{
+    if(!driveSync)throw new Error('Drive album export is only available in browser storage mode.');
+    return driveSync.createDriveAlbum(library,{albumName,detectionIds,confirmed});
+  },
   openInCatchForEdit,
   importCloudPhotos,
   exportAiSummary:(options={})=>buildAiSummary(library,options),

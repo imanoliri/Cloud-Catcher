@@ -12,12 +12,16 @@
 - **Recovery & disconnection:** Revoked consent (`401`/`403`) or lost network transitions cleanly to `Reconnect required` / `Offline — local edits safe` without touching IndexedDB. Disconnecting Drive removes only the sync binding; local catches remain intact. JSON export/import remains available without OAuth.
 - **LifeOS coexistence:** When served via LifeOS (`/cloud-catcher/` or `?storage=lifeos`), `LifeOsStorageProvider` remains the single sync target so there are never two competing clouds.
 
+- **Single canonical Drive-backed atlas:** One private Drive-backed atlas is supported per connected folder.
+- **Explicit confirmable album export (`Create Drive album`):** Users may optionally export a user-named selection of **confirmed** catches into a subfolder under the connected Atlas folder. Each unique original photo is copied once (`appProperties.cloudCatcherKind=album-original`) alongside a derived `cloud-catcher-album.json` (`format: "cloud-catcher-drive-album"`, `schemaVersion: "1"`, `canonicalFolderId`, normalized `0..1` crop coordinates, labels, confidence, and notes). Zero background account-wide photo scans, zero public links, and editing/deleting an exported album folder never modifies the canonical atlas.
+
 ## Programmatic API
 
 ```js
 const provider = new GoogleDriveStorageProvider({ accessToken, folderId });
 const loaded = await provider.loadLibrary({ localPhotosById });
 const saved = await provider.saveLibrary(loaded, { expectedRevision });
+const album = await provider.exportDriveAlbum({ albumName: 'Spring Sky', library: loaded, detectionIds });
 ```
 
-On the page, `window.cloudCatcher` exposes `getDriveStatus`, `connectDrive`, `backupToDrive`, `restoreFromDrive`, `syncDrive`, `resolveDriveConflict`, `setDriveAutoSync`, and `disconnectDrive`.
+On the page, `window.cloudCatcher` exposes `getDriveStatus`, `connectDrive`, `backupToDrive`, `restoreFromDrive`, `syncDrive`, `resolveDriveConflict`, `setDriveAutoSync`, `createDriveAlbum`, and `disconnectDrive`.

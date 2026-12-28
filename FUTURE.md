@@ -63,7 +63,7 @@ This document tracks remaining future journeys for Cloud Catcher beyond the comp
 
 ### F6 — “What is this cloud?” (Pilot implemented)
 
-**Status:** Single-photo pilot implemented via `src/vision-schema.js`, `src/vision.js`, `server/vision-adapter.mjs`, and `netlify/functions/suggest-clouds.mjs`. Sends only an orientation-corrected, resized, EXIF/GPS-stripped JPEG copy on explicit **Suggest catches** tap; saves results strictly as `proposed` (including `unknown`). Live inference requires server-side `OPENAI_API_KEY`.
+**Status:** Single-photo pilot implemented via `src/vision-schema.js`, `src/vision.js`, `server/vision-adapter.mjs`, and owner-only `/api/lifeos/cloud-suggestions` (legacy `/.netlify/functions/suggest-clouds` retired), plus offline zero-upload selected-crop classification and multi-cloud region proposals (`src/offline-model.js`, `src/offline-classifier-core.js`, `src/region-proposer.js`, `src/offline-classifier-worker.js`, `src/offline-classifier.js`). Paid cloud inference requires server-side `OPENAI_API_KEY` and mounting `/api/lifeos/cloud-suggestions` on LifeOS.
 
 **Goal:** Upload/capture one image and have Cloud Catcher propose cloud genera automatically.
 

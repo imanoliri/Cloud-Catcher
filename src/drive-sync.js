@@ -722,6 +722,27 @@ export class DriveSyncController {
     this.emit();
     return { library: nextLibrary, remainingConflicts: this.state.pendingConflicts.length };
   }
+
+  async createDriveAlbum(localLibrary, { albumName, detectionIds, confirmed = false } = {}) {
+    if (confirmed !== true) {
+      throw new Error('Confirm album export before creating a Google Drive album.');
+    }
+    if (!this.state.connected) {
+      throw new Error('Connect Google Drive before creating a Drive album.');
+    }
+    if (!this.onlineProvider()) {
+      const err = new DriveNetworkError('Offline — reconnect to export a Google Drive album.');
+      this.handleError(err);
+      throw err;
+    }
+    try {
+      const provider = this.ensureProvider();
+      return await provider.exportDriveAlbum({ albumName, library: localLibrary, detectionIds });
+    } catch (err) {
+      this.handleError(err);
+      throw err;
+    }
+  }
 }
 
 export { DRIVE_SCOPE, DriveAuthError, DriveConflictError, DriveNetworkError };

@@ -468,7 +468,8 @@ function createSharedMockDrive(){
             if(nm&&f.name!==nm[1])return false;
             const pm=/'([^']+)' in parents/.exec(q);
             if(pm&&!(f.parents||[]).includes(pm[1]))return false;
-            if(q.includes("cloudCatcherKind' and value='original'")&&f.appProperties?.cloudCatcherKind!=='original')return false;
+            const ap=/appProperties has \{ key='([^']+)' and value='([^']+)' \}/.exec(q);
+            if(ap&&f.appProperties?.[ap[1]]!==ap[2])return false;
             return true;
           }).map(({content,...m})=>m);
           return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({files:items})});
@@ -717,4 +718,155 @@ test('AI local handoff exports metadata-only summary and imports validated propo
   await page.evaluate(()=>window.cloudCatcher.connectDrive({accessToken:'ya29.fake-drive-token-999'}));
   const syncRes=await page.evaluate(()=>window.cloudCatcher.syncDrive());
   expect(syncRes.status).toBe('synced');
+});
+
+test('offline selected-crop classifier works with zero network requests and handles no-cloud safely (#17)',async({page})=>{
+  const externalRequests=[];
+  await page.route('https://**/*',route=>{
+    if(route.request().resourceType()==='image'){
+      return route.fulfill({status:200,contentType:'image/svg+xml',body:tinySvg});
+    }
+    externalRequests.push(route.request().url());
+    return route.abort();
+  });
+
+  await page.getByRole('button',{name:'Catch'}).click();
+  const skyDataUrl=await page.evaluate(()=>{
+    const c=document.createElement('canvas');
+    c.width=320;c.height=240;
+    const ctx=c.getContext('2d');
+    const grad=ctx.createLinearGradient(0,0,0,240);
+    grad.addColorStop(0,'#3780e0');
+    grad.addColorStop(1,'#539eec');
+    ctx.fillStyle=grad;
+    ctx.fillRect(0,0,320,240);
+    // Bright puffy cumulus heap with shaded base
+    ctx.fillStyle='#c4c8cf';
+    ctx.beginPath();ctx.ellipse(160,136,78,34,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#f6f8fb';
+    ctx.beginPath();ctx.ellipse(160,114,68,36,0,0,Math.PI*2);ctx.fill();
+    return c.toDataURL('image/png');
+  });
+  const skyBuf=Buffer.from(skyDataUrl.split(',')[1],'base64');
+  await page.locator('#photo-file').setInputFiles({name:'offline-sky.png',mimeType:'image/png',buffer:skyBuf});
+  const selector=page.locator('.region-selector');
+  await expect(selector).toBeVisible();
+  await expect(page.locator('#classify-crop-offline')).toBeDisabled();
+
+  const box=await selector.boundingBox();
+  if(!box)throw new Error('Region selector missing bounds');
+  // Select the cumulus cloud region
+  await page.mouse.move(box.x+box.width*0.18,box.y+box.height*0.24);
+  await page.mouse.down();
+  await page.mouse.move(box.x+box.width*0.82,box.y+box.height*0.76,{steps:5});
+  await page.mouse.up();
+  await expect(page.locator('#classify-crop-offline')).toBeEnabled();
+  await page.locator('#classify-crop-offline').click();
+  await expect(page.locator('#offline-crop-result')).toContainText('zero upload');
+  await expect(page.locator('#offline-crop-result .offline-badge')).toBeVisible();
+  // Atlas remains empty until user explicitly saves
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(0);
+  // Pre-selected or manual choose -> save
+  const selectedVal=await page.locator('#det-type').inputValue();
+  if(!selectedVal)await page.locator('#det-type').selectOption('cumulus');
+  await page.locator('#save-detection').click();
+  await expect.poll(()=>page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(1);
+
+  // Drag clear blue sky corner -> explicit No cloud fallback
+  await selector.evaluate(el=>el.scrollIntoView({block:'center'}));
+  const box2=await selector.boundingBox();
+  if(!box2)throw new Error('Region selector missing bounds after save');
+  await page.mouse.move(box2.x+box2.width*0.03,box2.y+box2.height*0.04);
+  await page.mouse.down();
+  await page.mouse.move(box2.x+box2.width*0.22,box2.y+box2.height*0.22,{steps:4});
+  await page.mouse.up();
+  await expect(page.locator('#classify-crop-offline')).toBeEnabled();
+  await page.locator('#classify-crop-offline').click();
+  await expect(page.locator('#offline-crop-result .offline-badge')).toHaveText('No cloud');
+  await expect(page.locator('#save-detection')).toBeDisabled();
+
+  expect(externalRequests).toEqual([]);
+});
+
+test('multi-cloud offline proposer, move/resize, manual queue, and batch confirm store one original photo (#19)',async({page})=>{
+  await page.getByRole('button',{name:'Catch'}).click();
+  const multiDataUrl=await page.evaluate(()=>{
+    const c=document.createElement('canvas');
+    c.width=320;c.height=240;
+    const ctx=c.getContext('2d');
+    ctx.fillStyle='#3b83df';
+    ctx.fillRect(0,0,320,240);
+    // Horizon strip (buildings/trees) at bottom 18%
+    ctx.fillStyle='#3c5a32';
+    ctx.fillRect(0,196,320,44);
+    // Upper left cirrus streaks
+    ctx.fillStyle='#f3f6fb';
+    ctx.fillRect(24,26,112,8);
+    ctx.fillRect(36,42,100,8);
+    // Lower right cumulus heap
+    ctx.fillStyle='#bcc2cc';
+    ctx.beginPath();ctx.ellipse(230,140,56,28,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#f7f9fc';
+    ctx.beginPath();ctx.ellipse(230,122,48,26,0,0,Math.PI*2);ctx.fill();
+    return c.toDataURL('image/png');
+  });
+  await page.locator('#photo-file').setInputFiles({name:'multi-cloud.png',mimeType:'image/png',buffer:Buffer.from(multiDataUrl.split(',')[1],'base64')});
+  await expect(page.locator('#find-clouds-offline')).toBeVisible();
+  await page.locator('#find-clouds-offline').click();
+
+  await expect.poll(()=>page.locator('.draft-proposal-card').count()).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('.existing-region.is-proposed').first()).toBeVisible();
+  // Nothing written to Atlas yet
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(0);
+
+  // Redraw/select first draft box, verify corner handles appear, and drag a corner handle to resize
+  await page.locator('.draft-proposal-card [data-draft-action="redraw"]').first().click();
+  await expect(page.locator('.existing-region.is-editing .region-handle.handle-se')).toBeVisible();
+  const handle=page.locator('.existing-region.is-editing .region-handle.handle-se');
+  const hBox=await handle.boundingBox();
+  if(!hBox)throw new Error('Resize handle missing bounds');
+  await page.mouse.move(hBox.x+hBox.width/2,hBox.y+hBox.height/2);
+  await page.mouse.down();
+  await page.mouse.move(hBox.x+hBox.width/2+18,hBox.y+hBox.height/2+14,{steps:4});
+  await page.mouse.up();
+
+  // Confirm all ready drafts -> one original photo, multiple detections
+  const readyBtn=page.locator('#confirm-all-drafts');
+  const firstSelect=page.locator('.draft-proposal-card .draft-type').first();
+  if(!(await firstSelect.inputValue()))await firstSelect.selectOption('cirrus');
+  await expect(readyBtn).toBeEnabled();
+  await readyBtn.click();
+
+  await expect.poll(()=>page.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+  expect(await page.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBeGreaterThanOrEqual(1);
+
+  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+});
+
+test('Drive Data view clarifies single private atlas and exports confirmable Drive album (#16)',async({page})=>{
+  const drive=createSharedMockDrive();
+  await drive.attach(page);
+  const imgUrl=`data:image/svg+xml,${encodeURIComponent(tinySvg)}`;
+  await page.evaluate(async imageDataUrl=>{
+    await window.cloudCatcher.importCloudPhotos({
+      defaults:{location:'San Sebastián',source:'playwright'},
+      catches:[{originalName:'album-sky.svg',imageDataUrl,detections:[{cloudTypeId:'cumulus',confidence:.91,status:'confirmed',region:{type:'rect',x:.1,y:.1,width:.5,height:.4}}]}],
+    });
+    await window.cloudCatcher.connectDrive({accessToken:'tok-album-test'});
+    await window.cloudCatcher.backupToDrive();
+  },imgUrl);
+
+  await page.getByRole('button',{name:'Data'}).click();
+  await expect(page.locator('.drive-panel')).toContainText('One private Drive-backed atlas is supported');
+  await expect(page.locator('#drive-album-export')).toBeVisible();
+  await page.locator('#drive-album-name').fill('Spring Outing');
+  await page.locator('#drive-create-album-btn').click();
+  await expect(page.locator('#drive-album-confirm-box')).toContainText('Ready to export "Spring Outing"');
+  await page.locator('#drive-create-album-confirm').click();
+  await expect(page.locator('#drive-album-feedback')).toContainText('Created Drive album "Spring Outing"');
+  await expect(page.locator('#drive-album-feedback')).toContainText('canonical atlas was unchanged');
+
+  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
 });
