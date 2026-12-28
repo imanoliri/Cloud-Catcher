@@ -12,7 +12,9 @@ The programmatic in-page interface remains `window.cloudCatcher`:
 - `getStorageMode()` returns `'lifeos'` or `'browser'`.
 - `configureVision({endpoint})` overrides the owner-only LifeOS vision fallback endpoint (default `/api/lifeos/cloud-suggestions`; the legacy `/.netlify/functions/suggest-clouds` route is retired with HTTP `410` and no API keys ever live in browser code).
 - `getLifeOsVisionStatus()` checks owner authorization and returns configured provider, model, separate-billing notice, and persistent budget metadata via `GET /api/lifeos/cloud-suggestions` with zero billable calls.
-- `getDriveStatus()`, `connectDrive(opts)`, `backupToDrive()`, `restoreFromDrive()`, `syncDrive(opts)`, `resolveDriveConflict(conflictId, choice)`, `setDriveAutoSync(enabled)`, and `disconnectDrive()` manage optional private Google Drive folder backup/sync in standalone browser mode (see [`docs/GOOGLE_DRIVE.md`](GOOGLE_DRIVE.md)).
+- `classifyCropOffline(region | {imageDataUrl, region, orientation})` classifies a selected normalized crop locally in a Web Worker with zero network calls (`suggested`, `uncertain` / `unknown`, or `no_cloud`).
+- `findCloudsOffline(arg?)` proposes multiple distinct normalized cloud regions locally in one photo and classifies each independently with zero uploads.
+- `getDriveStatus()`, `connectDrive(opts)`, `backupToDrive()`, `restoreFromDrive()`, `syncDrive(opts)`, `resolveDriveConflict(conflictId, choice)`, `setDriveAutoSync(enabled)`, `createDriveAlbum({albumName, detectionIds, confirmed})`, and `disconnectDrive()` manage optional private Google Drive folder backup/sync and confirmable album export in standalone browser mode (see [`docs/GOOGLE_DRIVE.md`](GOOGLE_DRIVE.md)).
 - `addPhoto(data)` and `updatePhoto(id, patch)` create or edit photo metadata.
 - `addDetection(data)` and `updateDetection(id, patch)` create, redraw region, confirm, reject, or annotate detections (supporting optional `explanation` and `alternatives[]`).
 - `openInCatchForEdit(photoId, detectionId)` opens a stored photo in Catch with an existing region selected for visual redraw/refinement.

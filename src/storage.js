@@ -484,6 +484,183 @@ export class GoogleDriveStorageProvider{
 
   async exportArchive(library){return new Blob([JSON.stringify(canonicalizeLibraryMedia(validateLibrary(library)),null,2)],{type:'application/json'})}
   async importArchive(file){return parseImportArchiveText(await file.text())}
+
+  async ensureChildFolder(parentFolderId,name){
+    const safeParent=validateDriveFolderId(parentFolderId);
+    const cleanName=String(name||'').trim().slice(0,80);
+    if(!cleanName)throw new Error('Album name is required.');
+    const q=[
+      `name='${escapeQueryLiteral(cleanName)}'`,
+      `mimeType='application/vnd.google-apps.folder'`,
+      `trashed=false`,
+      safeParent?`'${escapeQueryLiteral(safeParent)}' in parents`:null,
+    ].filter(Boolean).join(' and ');
+    const r=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`);
+    if(!r.ok)throw new Error(`Drive album folder lookup failed: ${r.status}`);
+    const found=(await r.json()).files?.[0]||null;
+    if(found)return{id:found.id,name:found.name||cleanName};
+
+    const createRes=await this.request(`${this.apiBase}/drive/v3/files?fields=id,name`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        name:cleanName,
+        mimeType:'application/vnd.google-apps.folder',
+        ...(safeParent?{parents:[safeParent]}:{}),
+        appProperties:{cloudCatcherKind:'album-folder'},
+      }),
+    });
+    if(!createRes.ok)throw new Error(`Drive album folder creation failed: ${createRes.status}`);
+    const created=await createRes.json();
+    return{id:created.id,name:created.name||cleanName};
+  }
+
+  async exportDriveAlbum({albumName,library,detectionIds=[]}={}){
+    const cleanName=String(albumName||'').trim().slice(0,80);
+    if(!cleanName)throw new Error('Enter an album name before exporting.');
+    const cleanLib=canonicalizeLibraryMedia(validateLibrary(library));
+    const wanted=new Set((Array.isArray(detectionIds)?detectionIds:[]).map(id=>String(id||'').trim()).filter(Boolean));
+    if(!wanted.size)throw new Error('Select at least one confirmed catch for the Drive album.');
+
+    const selectedDetections=cleanLib.detections.filter(d=>wanted.has(d.id)&&d.status==='confirmed');
+    if(!selectedDetections.length)throw new Error('Only confirmed catches can be exported to a Drive album.');
+
+    const photoById=new Map(cleanLib.photos.map(p=>[p.id,p]));
+    const selectedPhotos=[];
+    const seenPhotoIds=new Set();
+    for(const det of selectedDetections){
+      if(seenPhotoIds.has(det.photoId))continue;
+      const photo=photoById.get(det.photoId);
+      if(!photo)continue;
+      seenPhotoIds.add(photo.id);
+      selectedPhotos.push(photo);
+    }
+
+    const rootFolder=await this.ensureFolder();
+    const albumFolder=await this.ensureChildFolder(rootFolder.id,cleanName);
+
+    // Check already-exported album originals inside this album subfolder only.
+    const existingQ=[
+      `appProperties has { key='cloudCatcherKind' and value='album-original' }`,
+      `trashed=false`,
+      `'${escapeQueryLiteral(albumFolder.id)}' in parents`,
+    ].join(' and ');
+    const listRes=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(existingQ)}&pageSize=1000&fields=files(id,name,mimeType,size,appProperties)`);
+    if(!listRes.ok)throw new Error(`Drive album listing failed: ${listRes.status}`);
+    const existingByPhotoId=new Map();
+    for(const f of (await listRes.json()).files||[]){
+      const pid=f.appProperties?.cloudCatcherPhotoId;
+      if(pid)existingByPhotoId.set(pid,f.id);
+    }
+
+    let uploadedCount=0;
+    let skippedCount=0;
+    const albumPhotos=[];
+    for(const photo of selectedPhotos){
+      let albumMediaFileId=existingByPhotoId.get(photo.id)||null;
+      if(albumMediaFileId){
+        skippedCount++;
+      }else if(photo.imageRef){
+        const parsed=parseDataUrl(photo.imageRef);
+        const mimeType=parsed?.mimeType||'application/octet-stream';
+        const rawBytes=parsed?.bytes||new TextEncoder().encode(String(photo.imageRef));
+        const filename=`cloud-catcher-photo-${safeIdForFilename(photo.id)}${extForMime(mimeType)}`;
+        const meta={
+          name:filename,
+          mimeType,
+          parents:[albumFolder.id],
+          appProperties:{
+            cloudCatcherKind:'album-original',
+            cloudCatcherPhotoId:photo.id,
+            cloudCatcherAlbumName:cleanName,
+          },
+        };
+        const boundary='cloud-catcher-album-orig-boundary';
+        const head=new TextEncoder().encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`);
+        const tail=new TextEncoder().encode(`\r\n--${boundary}--`);
+        const combined=new Uint8Array(head.byteLength+rawBytes.byteLength+tail.byteLength);
+        combined.set(head,0);
+        combined.set(rawBytes,head.byteLength);
+        combined.set(tail,head.byteLength+rawBytes.byteLength);
+        const upRes=await this.request(`${this.apiBase}/upload/drive/v3/files?uploadType=multipart&fields=id,name`,{
+          method:'POST',
+          headers:{'Content-Type':`multipart/related; boundary=${boundary}`},
+          body:combined,
+        });
+        if(!upRes.ok)throw new Error(`Drive album original upload failed: ${upRes.status}`);
+        albumMediaFileId=(await upRes.json()).id;
+        existingByPhotoId.set(photo.id,albumMediaFileId);
+        uploadedCount++;
+      }
+      albumPhotos.push({
+        id:photo.id,
+        location:photo.location,
+        observedAt:photo.observedAt,
+        originalName:photo.originalName,
+        width:photo.width,
+        height:photo.height,
+        albumMediaFileId,
+      });
+    }
+
+    const albumManifest={
+      format:'cloud-catcher-drive-album',
+      schemaVersion:'1',
+      albumName:cleanName,
+      createdAt:new Date().toISOString(),
+      canonicalFolderId:rootFolder.id,
+      note:'Exported album snapshot derived from the canonical Cloud Catcher Atlas. Editing or deleting this folder does not modify your canonical atlas.',
+      photos:albumPhotos,
+      detections:selectedDetections.map(d=>({
+        id:d.id,
+        photoId:d.photoId,
+        cloudTypeId:d.cloudTypeId,
+        confidence:d.confidence,
+        region:d.region,
+        status:d.status,
+        notes:d.notes||'',
+        source:d.source||'',
+      })),
+    };
+
+    const mQ=[
+      `name='cloud-catcher-album.json'`,
+      `trashed=false`,
+      `'${escapeQueryLiteral(albumFolder.id)}' in parents`,
+    ].join(' and ');
+    const mFindRes=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(mQ)}&fields=files(id,name)`);
+    if(!mFindRes.ok)throw new Error(`Drive album manifest lookup failed: ${mFindRes.status}`);
+    const existingManifestId=(await mFindRes.json()).files?.[0]?.id||null;
+
+    const mMeta={
+      name:'cloud-catcher-album.json',
+      mimeType:'application/json',
+      ...(!existingManifestId?{parents:[albumFolder.id]}:{}),
+      appProperties:{cloudCatcherKind:'album-manifest',cloudCatcherAlbumName:cleanName},
+    };
+    const mBoundary='cloud-catcher-album-manifest-boundary';
+    const mBody=`--${mBoundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(mMeta)}\r\n--${mBoundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(albumManifest,null,2)}\r\n--${mBoundary}--`;
+    const mUrl=existingManifestId
+      ?`${this.apiBase}/upload/drive/v3/files/${encodeURIComponent(existingManifestId)}?uploadType=multipart&fields=id,name`
+      :`${this.apiBase}/upload/drive/v3/files?uploadType=multipart&fields=id,name`;
+    const mSaveRes=await this.request(mUrl,{
+      method:existingManifestId?'PATCH':'POST',
+      headers:{'Content-Type':`multipart/related; boundary=${mBoundary}`},
+      body:mBody,
+    });
+    if(!mSaveRes.ok)throw new Error(`Drive album manifest save failed: ${mSaveRes.status}`);
+    const savedManifest=await mSaveRes.json();
+
+    return{
+      albumFolderId:albumFolder.id,
+      albumName:cleanName,
+      manifestFileId:savedManifest.id,
+      photoCount:albumPhotos.length,
+      detectionCount:selectedDetections.length,
+      uploadedCount,
+      skippedCount,
+    };
+  }
 }
 
 export function downloadBlob(blob,filename){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),500)}

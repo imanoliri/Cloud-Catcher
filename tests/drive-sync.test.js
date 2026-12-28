@@ -82,7 +82,8 @@ function createFakeDrive() {
         if (nameMatch && f.name !== nameMatch[1]) return false;
         const parentMatch = /'([^']+)' in parents/.exec(q);
         if (parentMatch && !(f.parents || []).includes(parentMatch[1])) return false;
-        if (q.includes("cloudCatcherKind' and value='original'") && f.appProperties?.cloudCatcherKind !== 'original') return false;
+        const apMatch = /appProperties has \{ key='([^']+)' and value='([^']+)' \}/.exec(q);
+        if (apMatch && f.appProperties?.[apMatch[1]] !== apMatch[2]) return false;
         return true;
       }).map(({ content, ...meta }) => meta);
       return new Response(JSON.stringify({ files: items }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -336,4 +337,43 @@ test('Offline edits, revoked consent (401), metered connection guard, and discon
   assert.equal(afterDisconnect.connected, false);
   assert.equal(storage.peek(), null);
   assert.equal(lib.photos.length, 1);
+});
+
+test('createDriveAlbum requires confirmation, copies unique originals once, and leaves canonical atlas untouched', async () => {
+  const fake = createFakeDrive();
+  const storage = createMemorySyncStorage();
+  const ctrl = new DriveSyncController({
+    storage,
+    providerFactory: opts => new GoogleDriveStorageProvider({ ...opts, fetchImpl: fake.fetchImpl }),
+    onlineProvider: () => true,
+  });
+
+  await ctrl.connect({ accessToken: 'valid-token' });
+  const photo = makePhoto({ location: 'San Sebastián', originalName: 'spring.jpg', imageRef: makeFakeImageDataUrl(9, 400) });
+  let lib = addPhoto(emptyLibrary(), photo);
+  const det1 = makeDetection({ photoId: photo.id, cloudTypeId: 'cumulus', status: 'confirmed', region: { type: 'rect', x: 0.1, y: 0.1, width: 0.4, height: 0.4 } });
+  const det2 = makeDetection({ photoId: photo.id, cloudTypeId: 'cirrus', status: 'confirmed', region: { type: 'rect', x: 0.55, y: 0.05, width: 0.35, height: 0.25 } });
+  const detProposed = makeDetection({ photoId: photo.id, cloudTypeId: 'stratus', status: 'proposed', region: { type: 'rect', x: 0.1, y: 0.6, width: 0.5, height: 0.2 } });
+  lib = addDetection(addDetection(addDetection(lib, det1), det2), detProposed);
+
+  await ctrl.backupNow(lib);
+  const statusBefore = ctrl.getStatus();
+
+  await assert.rejects(() => ctrl.createDriveAlbum(lib, { albumName: 'Spring', detectionIds: [det1.id], confirmed: false }), /Confirm album export/);
+  await assert.rejects(() => ctrl.createDriveAlbum(lib, { albumName: '  ', detectionIds: [det1.id], confirmed: true }), /album name/);
+  await assert.rejects(() => ctrl.createDriveAlbum(lib, { albumName: 'Spring', detectionIds: [detProposed.id], confirmed: true }), /Only confirmed catches/);
+
+  const res = await ctrl.createDriveAlbum(lib, { albumName: 'Spring Sky', detectionIds: [det1.id, det2.id, detProposed.id], confirmed: true });
+  assert.equal(res.albumName, 'Spring Sky');
+  assert.equal(res.detectionCount, 2);
+  assert.equal(res.photoCount, 1);
+  assert.equal(res.uploadedCount, 1);
+
+  // Re-exporting skips already-copied unique original
+  const res2 = await ctrl.createDriveAlbum(lib, { albumName: 'Spring Sky', detectionIds: [det1.id, det2.id], confirmed: true });
+  assert.equal(res2.uploadedCount, 0);
+  assert.equal(res2.skippedCount, 1);
+
+  // Canonical atlas revision unchanged
+  assert.equal(ctrl.getStatus().lastSyncedRevision, statusBefore.lastSyncedRevision);
 });

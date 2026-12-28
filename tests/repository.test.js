@@ -68,3 +68,23 @@ test('read-only MCP contract and connector stay isolated, scoped, and free of wr
   assert.match(mcpConnector,/isReadOnlyTool/);
   assert.match(mcpConnector,/isSymbolicLink/);
 });
+
+test('offline classifier and multi-cloud region proposer stay pure static assets with zero network calls',async()=>{
+  const offlineFiles=[
+    '../src/offline-model.js',
+    '../src/offline-classifier-core.js',
+    '../src/offline-classifier-worker.js',
+    '../src/offline-classifier.js',
+    '../src/region-proposer.js',
+  ];
+  for(const rel of offlineFiles){
+    const text=await readFile(new URL(rel,import.meta.url),'utf8');
+    assert.doesNotMatch(text,/\bfetch\s*\(/,`${rel} must never call fetch`);
+    assert.doesNotMatch(text,/from\s+['"]node:/,`${rel} must stay browser-compatible`);
+    assert.doesNotMatch(text,/OPENAI_API_KEY|LIFEOS_OWNER_TOKEN|sk-[A-Za-z0-9]{16,}/,`${rel} must not contain secrets`);
+  }
+  const sw=await readFile(new URL('../sw.js',import.meta.url),'utf8');
+  for(const asset of ['offline-model.js','offline-classifier-core.js','offline-classifier-worker.js','offline-classifier.js','region-proposer.js']){
+    assert.match(sw,new RegExp(asset.replaceAll('.','\\.')),`sw.js must cache ${asset} for offline use`);
+  }
+});

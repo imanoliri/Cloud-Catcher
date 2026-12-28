@@ -1,9 +1,20 @@
-const CACHE_NAME = 'cloud-catcher-pwa-v1';
+const CACHE_NAME = 'cloud-catcher-pwa-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './region-selector.js',
+  './region-selector.css',
+  './atlas-viewer.js',
+  './atlas-viewer.css',
+  './src/taxonomy.js',
+  './src/domain.js',
+  './src/offline-model.js',
+  './src/offline-classifier-core.js',
+  './src/offline-classifier-worker.js',
+  './src/offline-classifier.js',
+  './src/region-proposer.js',
   './manifest.webmanifest',
   './icon.svg',
   './icons/icon-192.png',
