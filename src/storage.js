@@ -244,7 +244,7 @@ export class GoogleDriveStorageProvider{
       `mimeType='application/vnd.google-apps.folder'`,
       `trashed=false`,
     ].join(' and ');
-    const r=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`);
+    const r=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime&fields=files(id,name)`);
     if(!r.ok)throw new Error(`Drive folder lookup failed: ${r.status}`);
     const found=(await r.json()).files?.[0]||null;
     if(found){this.folderId=validateDriveFolderId(found.id);return found}
@@ -353,10 +353,14 @@ export class GoogleDriveStorageProvider{
     return record;
   }
 
-  async downloadOriginalPhoto(fileId){
+  async downloadOriginalPhoto(fileId,{fallbackMimeType=null}={}){
     const r=await this.request(`${this.apiBase}/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
     if(!r.ok)throw new Error(`Drive original download failed: ${r.status}`);
-    const mimeType=(r.headers.get('content-type')||'application/octet-stream').split(';')[0].trim();
+    const headerMime=(r.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+    const fallback=String(fallbackMimeType||'').split(';')[0].trim().toLowerCase();
+    const mimeType=headerMime.startsWith('image/')
+      ?headerMime
+      :(fallback.startsWith('image/')?fallback:(headerMime||'application/octet-stream'));
     const buf=new Uint8Array(await r.arrayBuffer());
     return bytesToDataUrl(buf,mimeType);
   }
@@ -444,7 +448,7 @@ export class GoogleDriveStorageProvider{
           continue;
         }
         if(photo.mediaFileId){
-          photo.imageRef=await this.downloadOriginalPhoto(photo.mediaFileId);
+          photo.imageRef=await this.downloadOriginalPhoto(photo.mediaFileId,{fallbackMimeType:photo.mediaMimeType});
         }
       }
       return lib;
@@ -495,7 +499,7 @@ export class GoogleDriveStorageProvider{
       `trashed=false`,
       safeParent?`'${escapeQueryLiteral(safeParent)}' in parents`:null,
     ].filter(Boolean).join(' and ');
-    const r=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`);
+    const r=await this.request(`${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime&fields=files(id,name)`);
     if(!r.ok)throw new Error(`Drive album folder lookup failed: ${r.status}`);
     const found=(await r.json()).files?.[0]||null;
     if(found)return{id:found.id,name:found.name||cleanName};

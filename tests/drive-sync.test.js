@@ -377,3 +377,151 @@ test('createDriveAlbum requires confirmation, copies unique originals once, and 
   // Canonical atlas revision unchanged
   assert.equal(ctrl.getStatus().lastSyncedRevision, statusBefore.lastSyncedRevision);
 });
+
+test('Post-conflict Keep local and Keep both survive subsequent syncNow without silent overwrite', async () => {
+  // Scenario A: Keep local propagates cleanly to both profiles with 1 original photo
+  {
+    const fake = createFakeDrive();
+    const makeCtrl = () => new DriveSyncController({
+      storage: createMemorySyncStorage(),
+      providerFactory: opts => new GoogleDriveStorageProvider({ ...opts, fetchImpl: fake.fetchImpl }),
+    });
+    const ctrlA = makeCtrl();
+    const ctrlB = makeCtrl();
+    const stA = await ctrlA.connect({ accessToken: 'valid-token' });
+    await ctrlB.connect({ accessToken: 'valid-token', folderId: stA.folderId });
+
+    const photo = makePhoto({ location: 'Bilbao', originalName: 'post-conflict-local.jpg', imageRef: makeFakeImageDataUrl(11, 500) });
+    const det = makeDetection({ photoId: photo.id, cloudTypeId: 'cumulus', status: 'proposed', notes: 'base', region: { type: 'rect', x: 0.1, y: 0.1, width: 0.4, height: 0.4 } });
+    let libA = addDetection(addPhoto(emptyLibrary(), photo), det);
+    await ctrlA.syncNow(libA);
+    let libB = (await ctrlB.restoreNow(emptyLibrary())).library;
+
+    libA = updateDetection(libA, det.id, { notes: 'Edit from A' });
+    libB = updateDetection(libB, det.id, { notes: 'Edit from B' });
+    await ctrlA.syncNow(libA);
+    const conflictRes = await ctrlB.syncNow(libB);
+    assert.equal(conflictRes.status, 'conflict');
+
+    const resolved = await ctrlB.resolveConflict(conflictRes.library, conflictRes.conflicts[0].id, 'local');
+    assert.equal(resolved.remainingConflicts, 0);
+    const afterSyncB = await ctrlB.syncNow(resolved.library);
+    assert.equal(afterSyncB.status, 'synced');
+    assert.equal(afterSyncB.library.photos.length, 1);
+    assert.equal(afterSyncB.library.detections.find(d => d.id === det.id).notes, 'Edit from B');
+
+    const afterSyncA = await ctrlA.syncNow(libA);
+    assert.equal(afterSyncA.status, 'synced');
+    assert.equal(afterSyncA.library.photos.length, 1);
+    assert.equal(afterSyncA.library.detections.find(d => d.id === det.id).notes, 'Edit from B');
+  }
+
+  // Scenario B: Keep both keeps Profile B's edit and Profile A's copy after subsequent syncNow
+  {
+    const fake = createFakeDrive();
+    const makeCtrl = () => new DriveSyncController({
+      storage: createMemorySyncStorage(),
+      providerFactory: opts => new GoogleDriveStorageProvider({ ...opts, fetchImpl: fake.fetchImpl }),
+    });
+    const ctrlA = makeCtrl();
+    const ctrlB = makeCtrl();
+    const stA = await ctrlA.connect({ accessToken: 'valid-token' });
+    await ctrlB.connect({ accessToken: 'valid-token', folderId: stA.folderId });
+
+    const photo = makePhoto({ location: 'Bilbao', originalName: 'post-conflict-both.jpg', imageRef: makeFakeImageDataUrl(12, 500) });
+    const det = makeDetection({ photoId: photo.id, cloudTypeId: 'cumulus', status: 'proposed', notes: 'base', region: { type: 'rect', x: 0.1, y: 0.1, width: 0.4, height: 0.4 } });
+    let libA = addDetection(addPhoto(emptyLibrary(), photo), det);
+    await ctrlA.syncNow(libA);
+    let libB = (await ctrlB.restoreNow(emptyLibrary())).library;
+
+    libA = updateDetection(libA, det.id, { notes: 'Edit from A' });
+    libB = updateDetection(libB, det.id, { notes: 'Edit from B' });
+    await ctrlA.syncNow(libA);
+    const conflictRes = await ctrlB.syncNow(libB);
+    assert.equal(conflictRes.status, 'conflict');
+
+    const resolved = await ctrlB.resolveConflict(conflictRes.library, conflictRes.conflicts[0].id, 'keep-both');
+    assert.equal(resolved.library.detections.length, 2);
+    const afterSyncB = await ctrlB.syncNow(resolved.library);
+    assert.equal(afterSyncB.status, 'synced');
+    assert.equal(afterSyncB.library.photos.length, 1);
+    assert.equal(afterSyncB.library.detections.length, 2);
+    const notesList = afterSyncB.library.detections.map(d => d.notes).sort();
+    assert.deepEqual(notesList, ['Edit from A (from Drive)', 'Edit from B']);
+  }
+});
+
+test('requestGoogleDriveToken handles GIS error_callback cleanly and forwards prompt', async () => {
+  const { requestGoogleDriveToken } = await import('../src/drive-sync.js');
+  const prevGoogle = globalThis.google;
+  try {
+    let seenPrompt = null;
+    globalThis.google = {
+      accounts: {
+        oauth2: {
+          initTokenClient(cfg) {
+            return {
+              requestAccessToken(reqOpts) {
+                seenPrompt = reqOpts?.prompt ?? null;
+                cfg.error_callback?.({ type: 'popup_closed' });
+              },
+            };
+          },
+        },
+      },
+    };
+    await assert.rejects(
+      () => requestGoogleDriveToken({ clientId: 'test-client.apps.googleusercontent.com', prompt: 'consent' }),
+      err => err instanceof DriveAuthError && /popup was closed/i.test(err.message),
+    );
+    assert.equal(seenPrompt, 'consent');
+
+    globalThis.google = {
+      accounts: {
+        oauth2: {
+          initTokenClient(cfg) {
+            return {
+              requestAccessToken() {
+                cfg.error_callback?.({ type: 'popup_failed_to_open' });
+              },
+            };
+          },
+        },
+      },
+    };
+    await assert.rejects(
+      () => requestGoogleDriveToken({ clientId: 'test-client.apps.googleusercontent.com' }),
+      err => err instanceof DriveAuthError && /blocked/i.test(err.message),
+    );
+  } finally {
+    if (prevGoogle === undefined) delete globalThis.google;
+    else globalThis.google = prevGoogle;
+  }
+});
+
+test('GoogleDriveStorageProvider.loadLibrary falls back to photo mediaMimeType when Drive responds octet-stream', async () => {
+  const fake = createFakeDrive();
+  const baseFetch = fake.fetchImpl;
+  const octetFetch = async (urlStr, init = {}) => {
+    const res = await baseFetch(urlStr, init);
+    const url = new URL(String(urlStr));
+    if (url.pathname.startsWith('/drive/v3/files/') && url.searchParams.get('alt') === 'media' && res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.startsWith('image/')) {
+        const buf = await res.arrayBuffer();
+        return new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+      }
+    }
+    return res;
+  };
+
+  const provider = new GoogleDriveStorageProvider({ accessToken: 'valid-token', fetchImpl: octetFetch });
+  await provider.ensureFolder();
+  const photo = makePhoto({ location: 'Bilbao', originalName: 'sky-octet.jpg', imageRef: makeFakeImageDataUrl(5, 320) });
+  const lib = addPhoto(emptyLibrary(), photo);
+  await provider.saveLibrary(lib);
+
+  const restored = await provider.loadLibrary();
+  assert.equal(restored.photos.length, 1);
+  assert.ok(restored.photos[0].imageRef.startsWith('data:image/jpeg;base64,'), `expected image/jpeg data URL, got ${restored.photos[0].imageRef.slice(0, 40)}`);
+});
