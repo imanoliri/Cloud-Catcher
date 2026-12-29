@@ -1262,16 +1262,20 @@ function wireDriveSection(){
     if(!feedback)return;
     feedback.innerHTML=text?`<div class="feedback ${isError?'error':''}">${escapeHtml(text)}</div>`:'';
   };
-  const connectWithOAuth=async(existingFolderId=null)=>{
+  const connectWithOAuth=async(existingFolderId=null,{prompt=''}={})=>{
     const clientId=views.data.querySelector('#drive-client-id')?.value?.trim()||driveSync.getStatus().clientId;
     const folderId=existingFolderId??(views.data.querySelector('#drive-folder-id')?.value?.trim()||null);
     if(!clientId){
       setMsg('No Google OAuth Client ID is configured yet. Enter your Client ID above, or continue using local-only storage with Export/Import.',true);
       return;
     }
+    const connectBtn=views.data.querySelector('#drive-connect');
+    const reconnectBtn=views.data.querySelector('#drive-reconnect');
+    if(connectBtn)connectBtn.disabled=true;
+    if(reconnectBtn)reconnectBtn.disabled=true;
     try{
       setMsg('Requesting least-privilege Google Drive consent…');
-      const token=await requestGoogleDriveToken({clientId});
+      const token=await requestGoogleDriveToken({clientId,prompt});
       await driveSync.connect({accessToken:token,folderId,clientId});
       renderData();
     }catch(error){
@@ -1281,7 +1285,7 @@ function wireDriveSection(){
     }
   };
   views.data.querySelector('#drive-connect')?.addEventListener('click',()=>connectWithOAuth(null));
-  views.data.querySelector('#drive-reconnect')?.addEventListener('click',()=>connectWithOAuth(driveSync.getStatus().folderId));
+  views.data.querySelector('#drive-reconnect')?.addEventListener('click',()=>connectWithOAuth(driveSync.getStatus().folderId,{prompt:'consent'}));
   views.data.querySelector('#drive-backup')?.addEventListener('click',async()=>{
     try{await driveSync.backupNow(library);renderData()}catch(_){renderData()}
   });

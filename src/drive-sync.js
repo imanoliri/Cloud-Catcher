@@ -292,7 +292,7 @@ export function isMeteredConnection(connectionLike = globalThis.navigator?.conne
 }
 
 let gisLoadPromise = null;
-export async function requestGoogleDriveToken({ clientId, scope = DRIVE_SCOPE } = {}) {
+export async function requestGoogleDriveToken({ clientId, scope = DRIVE_SCOPE, prompt = '' } = {}) {
   const cleanClient = String(clientId || '').trim();
   if (!cleanClient) {
     throw new Error('Enter a Google OAuth Client ID before connecting to Google Drive.');
@@ -312,18 +312,36 @@ export async function requestGoogleDriveToken({ clientId, scope = DRIVE_SCOPE } 
     await gisLoadPromise;
   }
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = token => {
+      if (settled) return;
+      settled = true;
+      resolve(token);
+    };
+    const finishReject = err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const tokenClient = globalThis.google.accounts.oauth2.initTokenClient({
       client_id: cleanClient,
       scope,
       callback: resp => {
         if (resp?.error || !resp?.access_token) {
-          reject(new DriveAuthError(resp?.error_description || resp?.error || 'Google Drive consent was cancelled.'));
+          finishReject(new DriveAuthError(resp?.error_description || resp?.error || 'Google Drive consent was cancelled.'));
           return;
         }
-        resolve(resp.access_token);
+        finishResolve(resp.access_token);
+      },
+      error_callback: err => {
+        const type = err?.type || err?.message || 'popup_closed';
+        const message = type === 'popup_failed_to_open'
+          ? 'Google Drive sign-in popup was blocked by the browser. Allow popups and try again.'
+          : 'Google Drive sign-in popup was closed before completing authorization.';
+        finishReject(new DriveAuthError(message));
       },
     });
-    tokenClient.requestAccessToken({ prompt: '' });
+    tokenClient.requestAccessToken({ prompt });
   });
 }
 
@@ -369,6 +387,7 @@ export class DriveSyncController {
       lastError: '',
       pendingConflicts: [],
       baseSnapshot: null,
+      conflictRemoteSnapshot: null,
     };
   }
 
@@ -393,6 +412,7 @@ export class DriveSyncController {
         lastMetrics: saved.lastMetrics || null,
         pendingConflicts: Array.isArray(saved.pendingConflicts) ? saved.pendingConflicts : [],
         baseSnapshot: saved.baseSnapshot || null,
+        conflictRemoteSnapshot: saved.conflictRemoteSnapshot || null,
         status: saved.pendingConflicts?.length ? 'conflict' : (saved.connected ? 'auth_expired' : 'local_only'),
         lastError: saved.connected ? 'Reconnect your Google Drive session to resume syncing.' : '',
       };
@@ -494,6 +514,7 @@ export class DriveSyncController {
       lastError: '',
       pendingConflicts: [],
       baseSnapshot: null,
+      conflictRemoteSnapshot: null,
     };
     if (typeof this.storage?.clearSyncState === 'function') {
       await this.storage.clearSyncState();
@@ -571,6 +592,7 @@ export class DriveSyncController {
     this.state.lastError = '';
     this.state.pendingConflicts = [];
     this.state.baseSnapshot = stripBaseSnapshot(clean);
+    this.state.conflictRemoteSnapshot = null;
     this.state.status = 'connected';
     await this.persistState();
     this.emit();
@@ -615,11 +637,13 @@ export class DriveSyncController {
       this.state.lastSyncedRevision = remoteRevision;
       if (merged.conflicts.length) {
         this.state.pendingConflicts = merged.conflicts;
+        this.state.conflictRemoteSnapshot = stripBaseSnapshot(remoteLibrary);
         this.state.status = 'conflict';
         this.state.lastError = `${merged.conflicts.length} concurrent edit conflict${merged.conflicts.length === 1 ? '' : 's'} need review before syncing.`;
       } else {
         this.state.pendingConflicts = [];
         this.state.baseSnapshot = stripBaseSnapshot(merged.library);
+        this.state.conflictRemoteSnapshot = null;
         this.state.lastSyncedAt = new Date().toISOString();
         this.state.status = 'connected';
         this.state.lastError = '';
@@ -681,6 +705,7 @@ export class DriveSyncController {
           if (merged.conflicts.length) {
             this.state.lastSyncedRevision = remoteRevision;
             this.state.pendingConflicts = merged.conflicts;
+            this.state.conflictRemoteSnapshot = stripBaseSnapshot(remoteLibrary);
             this.state.status = 'conflict';
             this.state.lastError = `${merged.conflicts.length} concurrent edit conflict${merged.conflicts.length === 1 ? '' : 's'} detected. Choose Keep local, Use Drive, or Keep both.`;
             await this.persistState();
@@ -712,11 +737,35 @@ export class DriveSyncController {
     const conflict = this.state.pendingConflicts.find(c => c.id === conflictId);
     if (!conflict) throw new Error(`Sync conflict not found: ${conflictId}`);
     const nextLibrary = resolveSyncConflict(localLibrary, conflict, choice);
+    let fallbackRemoteBase = null;
+    if (!this.state.conflictRemoteSnapshot) {
+      const priorIds = new Set((localLibrary?.detections || []).map(d => d.id));
+      const newIds = choice === 'keep-both'
+        ? (nextLibrary.detections || []).map(d => d.id).filter(id => !priorIds.has(id))
+        : [];
+      const newIdSet = new Set(newIds);
+      const base = structuredClone(this.state.baseSnapshot || stripBaseSnapshot(nextLibrary));
+      if (newIdSet.size) {
+        base.detections = (base.detections || []).filter(d => !newIdSet.has(d.id));
+      }
+      const idx = (base.detections || []).findIndex(d => d.id === conflict.entityId);
+      if (idx !== -1 && conflict.remote) {
+        base.detections[idx] = structuredClone(conflict.remote);
+      } else if (conflict.remote) {
+        base.detections = [...(base.detections || []), structuredClone(conflict.remote)];
+      }
+      fallbackRemoteBase = base;
+    }
     this.state.pendingConflicts = this.state.pendingConflicts.filter(c => c.id !== conflictId);
     if (!this.state.pendingConflicts.length) {
       this.state.status = this.state.connected ? 'connected' : 'local_only';
       this.state.lastError = '';
-      this.state.baseSnapshot = stripBaseSnapshot(nextLibrary);
+      // Anchor the next 3-way merge base to the remote Drive snapshot at lastSyncedRevision
+      // so Keep local / Keep both choices are treated as local changes to push, not overwritten.
+      this.state.baseSnapshot = this.state.conflictRemoteSnapshot || fallbackRemoteBase;
+      this.state.conflictRemoteSnapshot = null;
+    } else if (!this.state.conflictRemoteSnapshot && fallbackRemoteBase) {
+      this.state.baseSnapshot = fallbackRemoteBase;
     }
     await this.persistState();
     this.emit();

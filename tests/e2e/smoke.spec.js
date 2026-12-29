@@ -560,6 +560,16 @@ test('Google Drive two-profile backup, restore, conflict resolution, revoked con
     expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
     expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
 
+    // Sync after resolving must preserve BOTH detections (never silently overwrite resolved local choice)
+    await pageB.locator('#drive-sync').click();
+    await expect(pageB.locator('.drive-badge')).toContainText('Connected');
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().photos.length)).toBe(1);
+    expect(await pageB.evaluate(()=>window.cloudCatcher.getLibrary().detections.length)).toBe(2);
+    const postSyncNotes=await pageB.evaluate(()=>window.cloudCatcher.getLibrary().detections.map(d=>d.notes).sort());
+    expect(postSyncNotes).toEqual(['A edit (from Drive)','B edit']);
+    const postSyncOverflow=await pageB.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+    expect(postSyncOverflow).toBeLessThanOrEqual(1);
+
     // Simulate revoked consent (401) -> auth_expired status, local atlas intact
     drive.setRevoked(true);
     await pageB.locator('#drive-sync').click();
